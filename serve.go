@@ -86,6 +86,11 @@ func runServe(dbPath, addr string, dev bool) {
 
 	if dev {
 		fmt.Println("demo mode (-dev): using seeded fake Jellyfin/Stremio/Trakt data, real services are ignored")
+		// -dev is a scratch mode: refetch metadata from live sources on every
+		// run instead of serving up-to-15-day-old static-meta cache entries.
+		if err := st.ClearMetaCache(); err != nil {
+			log.Fatalf("clear meta cache: %v", err)
+		}
 	}
 	sv := NewServer(st, dev)
 	sv.loadToken()

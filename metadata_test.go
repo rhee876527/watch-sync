@@ -495,3 +495,90 @@ func TestMergeTVmazeCastEmptyCastFallsBackToCinemeta(t *testing.T) {
 		t.Fatalf("cast lost on empty TVmaze cast: %v, want %v", cine.Cast, before)
 	}
 }
+
+func TestClearMetaCache(t *testing.T) {
+	st := mustOpen(t)
+	defer st.Close()
+	if err := st.SetMeta("series:tt0096697", CinMeta{ID: "tt0096697", Name: "The Simpsons"}); err != nil {
+		t.Fatalf("seed meta: %v", err)
+	}
+	if err := st.SetCache(string(KindRating), "series:tt0096697", []byte("8.6")); err != nil {
+		t.Fatalf("seed rating: %v", err)
+	}
+	if err := st.ClearMetaCache(); err != nil {
+		t.Fatalf("clear: %v", err)
+	}
+	if _, _, ok, err := st.GetMeta("series:tt0096697"); err != nil || ok {
+		t.Fatalf("meta cache should be cleared: ok=%v err=%v", ok, err)
+	}
+	// Rating cache is a different kind and must survive.
+	if b, _, ok, err := st.GetCache(string(KindRating), "series:tt0096697"); err != nil || !ok || string(b) != "8.6" {
+		t.Fatalf("rating cache should survive: ok=%v b=%q err=%v", ok, b, err)
+	}
+}
+
+func TestSeriesReleaseInfo(t *testing.T) {
+	cases := []struct {
+		in, want string
+	}{
+		{"1989–", "1989-∞"},        // Cinemeta: continuing series, trailing en dash
+		{"1994-", "1994-∞"},        // TVmaze: continuing series, trailing hyphen
+		{"2011–2019", "2011–2019"}, // ended series unchanged
+		{"2008-2013", "2008-2013"}, // ended series unchanged
+		{"1994", "1994"},           // plain year (movie or unknown) unchanged
+		{"", ""},
+	}
+	for _, c := range cases {
+		if got := seriesReleaseInfo(c.in); got != c.want {
+			t.Errorf("seriesReleaseInfo(%q) = %q, want %q", c.in, got, c.want)
+		}
+	}
+}
+
+func TestCinemetaWriterFillsCreator(t *testing.T) {
+	// Cinemeta carries a series' creators in "writer" (not "creator"); that
+	// must map onto Creator so the detail view shows "Created by", and a
+	// still-running series' release info must read "1989-∞". (GoT never
+	// happens here — the wikidata fallback stays untested by this path.)
+	testCinemetaServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"meta":{"id":"tt0096697","name":"The Simpsons","type":"series",
+			"releaseInfo":"1989–","writer":["James L. Brooks","Matt Groening","Sam Simon"]}}`))
+	})
+	testAgregarrServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`[{"imdbId":"tt0096697","rating":8.6,"votes":2800000}]`))
+	})
+	testTVmazeServer(t, func(w http.ResponseWriter, r *http.Request) {
+		// Cast is thin (empty here); tvmaze lookup may be attempted for the
+		// merge. Return a valid show so the merge path succeeds quietly.
+		switch r.URL.Path {
+		case "/lookup/shows":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":456,"name":"The Simpsons"}`))
+		case "/shows/456/cast":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`[{"person":{"name":"Dan Castellaneta"}}]`))
+		default:
+			t.Errorf("unexpected path %q", r.URL.Path)
+			http.Error(w, "not found", 404)
+		}
+	})
+
+	m, err := fetchMetadata(context.Background(), Item{ProviderID: "tt0096697", Type: Series})
+	if err != nil {
+		t.Fatalf("fetchMetadata: %v", err)
+	}
+	want := []string{"James L. Brooks", "Matt Groening", "Sam Simon"}
+	if len(m.Creator) != len(want) {
+		t.Fatalf("creator = %v, want %v", m.Creator, want)
+	}
+	for i := range want {
+		if m.Creator[i] != want[i] {
+			t.Fatalf("creator[%d] = %q, want %q", i, m.Creator[i], want[i])
+		}
+	}
+	if m.ReleaseInfo != "1989-∞" {
+		t.Fatalf("releaseInfo = %q, want %q", m.ReleaseInfo, "1989-∞")
+	}
+}

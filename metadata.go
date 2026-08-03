@@ -56,7 +56,8 @@ type CinMeta struct {
 	Genres      []string `json:"genres"`
 	Cast        []string `json:"cast"`
 	Director    []string `json:"director"`
-	Creator     []string `json:"creator"` // series creators (P170/P50); movies have Director
+	Creator     []string `json:"creator"` // series creators
+	Writer      []string `json:"writer"`  // Cinemeta's creator list for series ("created by")
 }
 
 func itemMetaType(it Item) string {
@@ -184,15 +185,24 @@ func fetchMetadata(ctx context.Context, it Item) (CinMeta, error) {
 			m.ImdbRating = r
 		}
 	}
-	// Series have no director; fill the creator field from Wikidata (best
-	// effort — the detail view just omits it if unavailable). Movies keep
-	// Director from Cinemeta instead.
+	// Series have no director. Cinemeta carries their creators in its "writer"
+	// field (e.g. The Simpsons → James L. Brooks, Matt Groening, Sam Simon),
+	// which is richer than Wikidata's P170/P50 tagging, so map that onto
+	// Creator first. When Cinemeta has no writer, fall back to the Wikidata
+	// creator lookup (best effort — the detail view just omits the line if both
+	// are empty). Movies keep Director from Cinemeta instead.
 	if mtype == "series" {
+		if len(m.Creator) == 0 && len(m.Writer) > 0 {
+			m.Creator = m.Writer
+		}
 		if len(m.Creator) == 0 {
 			if c, cerr := fetchWikidataCreator(ctx, it.ProviderID); cerr == nil {
 				m.Creator = c
 			}
 		}
+		// Continuing series are marked open-ended ("1989–" from Cinemeta);
+		// render them with an explicit "∞" end.
+		m.ReleaseInfo = seriesReleaseInfo(m.ReleaseInfo)
 		// Cinemeta carries only a handful of cast for series (often 3), while
 		// TVmaze lists the full regular cast. When the primary source yielded
 		// a thin cast, merge in TVmaze's so the detail view stays rich.
@@ -262,7 +272,9 @@ func fetchTVmaze(ctx context.Context, imdbID string) (CinMeta, error) {
 		if len(show.Ended) >= 4 {
 			m.ReleaseInfo = show.Premiered[:4] + "-" + show.Ended[:4]
 		} else {
-			m.ReleaseInfo = show.Premiered[:4]
+			// Still airing (no end date yet): emit a trailing hyphen so
+			// seriesReleaseInfo renders it as "1994-∞".
+			m.ReleaseInfo = show.Premiered[:4] + "-"
 		}
 	}
 	if cast, err := fetchTVmazeCast(ctx, show.ID); err == nil {
@@ -564,6 +576,25 @@ func yearOf(iso string) string {
 		return iso[:4]
 	}
 	return ""
+}
+
+// seriesReleaseInfo renders a continuing series' year range with an explicit
+// open end ("1989-∞"). Cinemeta marks still-running series with a trailing en
+// dash ("1989–") and TVmaze with a trailing hyphen ("1994-"), since neither
+// has an end date; both normalize here. Ended series and movies pass through
+// unchanged.
+func seriesReleaseInfo(ri string) string {
+	t := strings.TrimSpace(ri)
+	if t == "" {
+		return ri
+	}
+	if strings.HasSuffix(t, "–") {
+		return t[:len(t)-len("–")] + "-∞"
+	}
+	if strings.HasSuffix(t, "-") {
+		return t[:len(t)-1] + "-∞"
+	}
+	return ri
 }
 
 // formatRuntime converts a Wikidata P2047 duration to "Xh YYm". The property
