@@ -29,7 +29,7 @@ const fragTemplates = `
 
 {{define "items"}}
   {{range .Rows}}
-  <tr class="clickable" data-on:click="$detail = true; if ($detailLoaded !== '{{.Key}}') { $detailLoaded = '{{.Key}}'; @get('/partials/detail?key=' + encodeURIComponent('{{.Key}}')); } else { @get('/partials/live?key=' + encodeURIComponent('{{.Key}}')); }">
+  <tr class="clickable" data-on:click="$detail = true; if ($detailLoaded !== '{{.Key}}') { $detailLoaded = '{{.Key}}'; $detailLoading = true; @get('/partials/detail?key=' + encodeURIComponent('{{.Key}}')); } else { @get('/partials/live?key=' + encodeURIComponent('{{.Key}}')); }">
     <td>{{if .PosterURL}}<img class="poster" src="{{.PosterURL}}" {{if $fb := optFallback .PosterURL (metahubPoster .ProviderID)}}data-fb="{{$fb}}"{{end}} loading="lazy" alt="">{{else}}<span class="poster"></span>{{end}}</td>
     <td>
       <div class="item-title">{{.Title}} {{if .Season}}<span class="muted">S{{.Season}}E{{.Episode}}</span>{{end}}</div>

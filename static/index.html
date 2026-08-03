@@ -11,7 +11,7 @@
 <script type="module" src="/datastar.js"></script>
 </head>
 <body
-  data-signals='{"tab":"dashboard","status":"","type":"","query":"","busy":false,"showMirror":false,"confirmed":"","detail":false,"detailLoaded":"","toast":"","_token":""}'
+  data-signals='{"tab":"dashboard","status":"","type":"","query":"","busy":false,"showMirror":false,"confirmed":"","detail":false,"detailLoaded":"","detailLoading":false,"toast":"","_token":""}'
   data-init="@get('/partials/dashboard'); @get('/partials/items'); @get('/partials/actions'); @get('/partials/settings'); @get('/partials/logs')"
 >
 <header>
@@ -74,7 +74,11 @@
   </section>
 </main>
 
-<div id="detail" class="modal-overlay" data-show="$detail" data-on:click="$detail = false">
+<div id="detail-loading" class="modal-overlay" data-show="$detail && $detailLoading" data-on:click="$detail = false">
+  <div class="modal-card" data-on:click__stop="0"><div class="hint">Loading…</div></div>
+</div>
+
+<div id="detail" class="modal-overlay" data-show="$detail && !$detailLoading" data-on:click="$detail = false">
   <div class="modal-card"><div class="hint">Loading…</div></div>
 </div>
 

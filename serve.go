@@ -375,7 +375,9 @@ func (s *Server) partialDetail(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, terr.Error(), 500)
 		return
 	}
-	s.patch(w, r, "detail", frag)
+	sse := datastar.NewSSE(w, r)
+	_ = sse.PatchElements(frag, datastar.WithModeInner(), datastar.WithSelector("#detail"))
+	_ = sse.PatchSignals(mustJSON(map[string]any{"detailLoading": false}))
 }
 
 // partialLive increments the already-rendered detail card: only the volatile
