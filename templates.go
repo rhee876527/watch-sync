@@ -54,8 +54,8 @@ const fragTemplates = `
 <div class="modal-card" data-on:click__stop="0">
   <button class="modal-close" data-on:click="$detail = false" aria-label="Close">×</button>
   <div class="meta-hero">
-    <div class="meta-backdrop" {{if .Meta.Background}}style="background-image:url('{{.Meta.Background}}')"{{end}}></div>
-    <img class="meta-poster" src="{{if .Meta.Poster}}{{.Meta.Poster}}{{else}}{{.Row.PosterURL}}{{end}}" alt="{{.Row.Title}}">
+    <div class="meta-backdrop" {{if .Meta.Background}}style="background-image:url('{{.Meta.Background}}')"{{else}}style="background-image:url('{{metahubBackground .Row.ProviderID}}')"{{end}}></div>
+    <img class="meta-poster" src="{{if .Meta.Poster}}{{.Meta.Poster}}{{else}}{{if .Row.PosterURL}}{{.Row.PosterURL}}{{else}}{{metahubPoster .Row.ProviderID}}{{end}}{{end}}" alt="{{.Row.Title}}">
     <div class="meta-head">
       <div class="meta-kicker">{{if .HasMeta}}{{.Meta.Type}}{{else}}{{.Row.Type}}{{end}}{{if .Row.Season}} · S{{.Row.Season}}E{{.Row.Episode}}{{end}}</div>
       <h2>{{.Row.Title}}</h2>

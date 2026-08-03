@@ -218,9 +218,10 @@ func TestFetchWikidata(t *testing.T) {
 	if len(m.Cast) != 3 || m.Cast[0] != "Tim Robbins" {
 		t.Fatalf("cast: %v", m.Cast)
 	}
-	wantPoster := "https://commons.wikimedia.org/wiki/Special:FilePath/The_Shawshank_Redemption_poster.jpg?width=500"
-	if m.Poster != wantPoster {
-		t.Fatalf("poster: %q want %q", m.Poster, wantPoster)
+	// Wikidata never supplies a poster (P18 is unreliable: graffiti shots,
+	// logos, double-escaped URLs). The UI falls back to the metahub URL.
+	if m.Poster != "" {
+		t.Fatalf("expected empty poster from Wikidata, got %q", m.Poster)
 	}
 }
 

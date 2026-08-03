@@ -49,10 +49,12 @@ func NewServer(st *Store, dev bool) *Server {
 
 func parseTemplates() *template.Template {
 	t := template.New("fragments").Funcs(template.FuncMap{
-		"lineClass": lineClass,
-		"srcCell":   srcCell,
-		"join":      strings.Join,
-		"shortTime": shortTime,
+		"lineClass":         lineClass,
+		"srcCell":           srcCell,
+		"join":              strings.Join,
+		"shortTime":         shortTime,
+		"metahubPoster":     metahubPoster,
+		"metahubBackground": metahubBackground,
 	})
 	return template.Must(t.Parse(fragTemplates))
 }
@@ -363,6 +365,7 @@ func (s *Server) partialDetail(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
 	meta, err := cachedMeta(ctx, s.store, row.Item)
+	sanitizeMeta(&meta)
 	frag, terr := s.render("detail", detailData{
 		Row: row, Meta: meta, Key: key,
 		HasMeta: err == nil && meta.Name != "",
@@ -391,6 +394,7 @@ func (s *Server) partialLive(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
 	meta, err := cachedMeta(ctx, s.store, row.Item)
+	sanitizeMeta(&meta)
 	data := detailData{
 		Row: row, Meta: meta, Key: key,
 		HasMeta: err == nil && meta.Name != "",

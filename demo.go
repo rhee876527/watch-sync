@@ -227,5 +227,5 @@ func seedStremio() []Item {
 // poster returns the standard Cinemeta poster URL (the same images.metahub.space
 // scheme real Stremio library items carry). Loaded client-side by the browser.
 func poster(imdbID string) string {
-	return "https://images.metahub.space/poster/medium/" + imdbID + "/img"
+	return metahubPoster(imdbID)
 }

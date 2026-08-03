@@ -409,9 +409,10 @@ LIMIT 1`
 	if len(m.Cast) > 12 {
 		m.Cast = m.Cast[:12]
 	}
-	if f := val("poster"); f != "" {
-		m.Poster = "https://commons.wikimedia.org/wiki/Special:FilePath/" + url.PathEscape(base(f)) + "?width=500"
-	}
+	// No poster from Wikidata: P18 is "an image of the subject" (often a
+	// graffiti shot, a logo, or a double-escaped Special:FilePath URL), not
+	// a reliable movie poster. Renderers fall back to the deterministic
+	// metahub URL derived from the IMDb id instead.
 	return m, nil
 }
 
@@ -428,6 +429,36 @@ func base(p string) string {
 		return p[i+1:]
 	}
 	return p
+}
+
+// metahubPoster returns the deterministic Cinemeta poster URL for an IMDb id
+// (the same images.metahub.space scheme Stremio items carry). It is the
+// last-resort poster fallback when neither metadata nor the library row
+// provides one, so every card reliably loads a real image.
+func metahubPoster(imdbID string) string {
+	return "https://images.metahub.space/poster/medium/" + imdbID + "/img"
+}
+
+// metahubBackground mirrors metahubPoster for the modal backdrop.
+func metahubBackground(imdbID string) string {
+	return "https://images.metahub.space/background/medium/" + imdbID + "/img"
+}
+
+// legacyWikimediaPoster matches the old, broken Wikidata poster URLs
+// (commons.wikimedia.org/wiki/Special:FilePath/…) that older caches may hold.
+// They double-escape spaces and point at non-poster images, so they 500/404;
+// renderers strip them so the metahub fallback applies.
+var legacyWikimediaPoster = regexp.MustCompile(`(^|/)commons\.wikimedia\.org/wiki/Special:FilePath`)
+
+// sanitizeMeta drops known-unusable image URLs from cached metadata so the
+// modal's fallback chain can supply a working image instead.
+func sanitizeMeta(m *CinMeta) {
+	if m.Poster != "" && legacyWikimediaPoster.MatchString(m.Poster) {
+		m.Poster = ""
+	}
+	if m.Background != "" && legacyWikimediaPoster.MatchString(m.Background) {
+		m.Background = ""
+	}
 }
 
 func yearOf(iso string) string {
