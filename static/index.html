@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en" data-theme="system">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#3b82f6">
+<title>watch-sync</title>
+<link rel="manifest" href="/manifest.json">
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/app.css">
+<script type="module" src="/datastar.js"></script>
+</head>
+<body
+  data-signals='{"tab":"dashboard","status":"","type":"","query":"","busy":false,"showMirror":false,"confirmed":"","detail":false,"detailKey":"","_token":""}'
+  data-init="@get('/partials/dashboard'); @get('/partials/items'); @get('/partials/actions'); @get('/partials/settings'); @get('/partials/logs')"
+>
+<header>
+  <div class="brand">
+    <span class="dot dot-live"></span>
+    <h1>watch-sync</h1>
+  </div>
+  <nav>
+    <button data-on:click="$tab = 'dashboard'" data-class:active="$tab === 'dashboard'">Dashboard</button>
+    <button data-on:click="$tab = 'items'" data-class:active="$tab === 'items'">Items</button>
+    <button data-on:click="$tab = 'actions'" data-class:active="$tab === 'actions'">Actions</button>
+    <button data-on:click="$tab = 'settings'" data-class:active="$tab === 'settings'">Settings</button>
+    <button data-on:click="$tab = 'logs'" data-class:active="$tab === 'logs'">Logs</button>
+  </nav>
+  <div class="head-actions">
+    <button data-on:click="@post('/actions/dry-run')" data-indicator:busy>Dry run</button>
+    <button class="primary" data-on:click="@post('/actions/sync')" data-indicator:busy>Sync now</button>
+    <span id="run-spinner" class="spinner" data-show="$busy"></span>
+  </div>
+</header>
+
+<main>
+  <section id="dashboard" data-show="$tab === 'dashboard'">
+    <div class="card"><p class="hint">Loading…</p></div>
+  </section>
+  <section id="items" data-show="$tab === 'items'">
+    <div class="card"><p class="hint">Loading…</p></div>
+  </section>
+  <section id="actions" data-show="$tab === 'actions'">
+    <div class="card"><p class="hint">Loading…</p></div>
+  </section>
+  <section id="settings" data-show="$tab === 'settings'">
+    <div class="card"><p class="hint">Loading…</p></div>
+  </section>
+  <section id="logs" data-show="$tab === 'logs'">
+    <div class="card"><p class="hint">Loading…</p></div>
+  </section>
+</main>
+
+<div id="detail" class="modal-overlay" data-show="$detail" data-on:click="$detail = false">
+  <div class="modal-card"><div class="hint">Loading…</div></div>
+</div>
+
+<footer>
+  <span>bound to 127.0.0.1 · preferences live in the local database</span>
+</footer>
+
+<script>
+if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.register('/sw.js').catch(function(){});
+}
+</script>
+</body>
+</html>

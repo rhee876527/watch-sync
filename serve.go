@@ -1,0 +1,762 @@
+package main
+
+import (
+	"context"
+	"embed"
+	"encoding/json"
+	"fmt"
+	"html/template"
+	"io/fs"
+	"log"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/starfederation/datastar-go/datastar"
+)
+
+//go:embed static
+var staticEmbed embed.FS
+
+// staticFS is rooted at the embedded static/ dir, so asset paths like
+// /app.css resolve directly (the shell references root-relative paths).
+var staticFS = mustSub(staticEmbed, "static")
+
+func mustSub(fsys fs.FS, dir string) fs.FS {
+	sub, err := fs.Sub(fsys, dir)
+	if err != nil {
+		panic(err)
+	}
+	return sub
+}
+
+type Server struct {
+	store *Store
+	eng   *Engine
+	tmpl  *template.Template
+	token string
+	// runMu serializes engine runs (UI actions vs the auto-sync ticker) so
+	// two runs can never interleave on the single sqlite connection.
+	runMu sync.Mutex
+}
+
+func NewServer(st *Store, dev bool) *Server {
+	eng := &Engine{Store: st}
+	eng.Client = makeClientFunc(st, dev)
+	return &Server{store: st, eng: eng, tmpl: parseTemplates()}
+}
+
+func parseTemplates() *template.Template {
+	t := template.New("fragments").Funcs(template.FuncMap{
+		"lineClass": lineClass,
+		"srcCell":   srcCell,
+		"join":      strings.Join,
+		"shortTime": shortTime,
+	})
+	return template.Must(t.Parse(fragTemplates))
+}
+
+func shortTime(v any) string {
+	switch t := v.(type) {
+	case time.Time:
+		if t.IsZero() {
+			return ""
+		}
+		return t.Format("2006-01-02 15:04")
+	case string:
+		tt, err := time.Parse(time.RFC3339, t)
+		if err != nil {
+			return t
+		}
+		return tt.Format("2006-01-02 15:04")
+	}
+	return ""
+}
+
+func runServe(dbPath, addr string, dev bool) {
+	st, err := OpenStore(dbPath)
+	if err != nil {
+		log.Fatalf("open %s: %v", dbPath, err)
+	}
+	defer st.Close()
+
+	if dev {
+		fmt.Println("demo mode (-dev): using seeded fake Jellyfin/Stremio/Trakt data, real services are ignored")
+	}
+	sv := NewServer(st, dev)
+	sv.loadToken()
+
+	if dev {
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+			defer cancel()
+			for _, it := range demoItems() {
+				if m, err := cachedMeta(ctx, st, it); err != nil {
+					log.Printf("[demo] metadata %s: %v", it.ProviderID, err)
+				} else if m.Name != "" {
+					log.Printf("[demo] cached metadata %s (%s)", it.ProviderID, m.Name)
+				}
+			}
+		}()
+	}
+	go autoSyncLoop(sv)
+
+	mux := http.NewServeMux()
+	mux.Handle("GET /app.css", http.FileServer(http.FS(staticFS)))
+	mux.Handle("GET /datastar.js", http.FileServer(http.FS(staticFS)))
+	mux.Handle("GET /manifest.json", http.FileServer(http.FS(staticFS)))
+	mux.Handle("GET /sw.js", http.FileServer(http.FS(staticFS)))
+	mux.Handle("GET /icon.svg", http.FileServer(http.FS(staticFS)))
+	mux.HandleFunc("GET /", sv.shell)
+	mux.HandleFunc("GET /partials/dashboard", sv.partialDashboard)
+	mux.HandleFunc("GET /partials/items", sv.partialItems)
+	mux.HandleFunc("GET /partials/actions", sv.partialActions)
+	mux.HandleFunc("GET /partials/settings", sv.partialSettings)
+	mux.HandleFunc("GET /partials/logs", sv.partialLogs)
+	mux.HandleFunc("GET /partials/detail", sv.partialDetail)
+	mux.HandleFunc("POST /actions/sync", sv.runSync)
+	mux.HandleFunc("POST /actions/dry-run", sv.runDryRun)
+	mux.HandleFunc("POST /actions/push", sv.runPush)
+	mux.HandleFunc("POST /actions/import-trakt", sv.runTraktImport)
+	mux.HandleFunc("POST /settings/save", sv.saveSettings)
+
+	fmt.Printf("watch-sync serve: http://%s\n", addr)
+	log.Fatal(http.ListenAndServe(addr, mux))
+}
+
+func (s *Server) loadToken() {
+	if v, ok, _ := s.store.GetSetting("token"); ok {
+		_ = json.Unmarshal(v, &s.token)
+	}
+}
+
+// requestToken is the UI token guard for shared hosts (frontend.md §Security).
+func (s *Server) requestToken(r *http.Request) string {
+	if t := r.URL.Query().Get("token"); t != "" {
+		return t
+	}
+	return r.Header.Get("X-Watch-Sync-Token")
+}
+
+// ---- shell ----
+
+func (s *Server) shell(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	body, _ := fs.ReadFile(staticFS, "index.html")
+	t := template.Must(template.New("index").Parse(string(body)))
+	var qs string
+	if s.token != "" {
+		qs = "?token=" + s.token
+	}
+	_ = t.Execute(w, map[string]string{"TokenQS": qs})
+}
+
+// ---- helpers ----
+
+// patch replaces the inner HTML of #id with frag (inner mode keeps the
+// section's data-show/attributes intact).
+func (s *Server) patch(w http.ResponseWriter, r *http.Request, id, frag string) {
+	sse := datastar.NewSSE(w, r)
+	_ = sse.PatchElements(frag, datastar.WithModeInner(), datastar.WithSelector("#"+id))
+}
+
+func (s *Server) render(frag string, data any) (string, error) {
+	var b strings.Builder
+	if err := s.tmpl.ExecuteTemplate(&b, frag, data); err != nil {
+		return "", err
+	}
+	return b.String(), nil
+}
+
+type healthStatus struct {
+	Service string
+	OK      bool
+	Msg     string
+	Push    bool
+}
+
+func (s *Server) health() []healthStatus {
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	settings, _ := s.store.AllSettings()
+	var out []healthStatus
+	for _, name := range []string{"jellyfin", "stremio"} {
+		c, ok := s.eng.Client(name)
+		if !ok {
+			continue
+		}
+		hs := healthStatus{Service: name, Push: pushEnabled(settings, name)}
+		if h, ok := c.(interface{ Health(context.Context) error }); ok {
+			if err := h.Health(ctx); err != nil {
+				hs.OK, hs.Msg = false, err.Error()
+			} else {
+				hs.OK, hs.Msg = true, "ok"
+			}
+		} else {
+			hs.OK, hs.Msg = true, "configured"
+		}
+		out = append(out, hs)
+	}
+	return out
+}
+
+func pushEnabled(settings map[string]json.RawMessage, name string) bool {
+	var push bool
+	if v, ok := settings[name+".push"]; ok && string(v) != "" {
+		_ = unmarshal(v, &push)
+	} else {
+		push = true
+	}
+	return push
+}
+
+// ---- dashboard ----
+
+type dashData struct {
+	Counts   map[string]int
+	Services []healthStatus
+	LastRun  string
+	AutoJf   bool
+	AutoSt   bool
+}
+
+func (s *Server) partialDashboard(w http.ResponseWriter, r *http.Request) {
+	fragID := "dashboard"
+	counts := s.counts()
+	services := s.health()
+	lastRun := ""
+	if v, ok, _ := s.store.GetSetting("_last_run"); ok {
+		var lr struct {
+			StartedAt string
+		}
+		_ = json.Unmarshal(v, &lr)
+		lastRun = lr.StartedAt
+	}
+	settings, _ := s.store.AllSettings()
+	frag, err := s.render("dashboard", dashData{
+		Counts: counts, Services: services, LastRun: lastRun,
+		AutoJf: pushEnabled(settings, "jellyfin"), AutoSt: pushEnabled(settings, "stremio"),
+	})
+	if err != nil {
+		http.Error(w, err.Error(), 500)
+		return
+	}
+	s.patch(w, r, fragID, frag)
+}
+
+func (s *Server) counts() map[string]int {
+	out := map[string]int{"pending": 0, "synced": 0, "failed": 0, "skipped": 0}
+	rows, err := s.store.ListLibrary("", "", "")
+	if err != nil {
+		return out
+	}
+	for _, st := range []string{"pending", "synced", "failed", "skipped"} {
+		filtered, err := s.store.ListLibrary(st, "", "")
+		if err == nil {
+			out[st] = len(filtered)
+		}
+	}
+	_ = rows
+	return out
+}
+
+// ---- items ----
+
+type itemsData struct {
+	Rows   []LibraryRow
+	Status string
+	Type   string
+	Query  string
+}
+
+type detailData struct {
+	Row     LibraryRow
+	Meta    CinMeta
+	Key     string
+	HasMeta bool
+}
+
+// autoSyncLoop runs eng.Run every `interval` seconds when the setting is > 0
+// (0 = off). It re-reads the setting each cycle so changes apply live.
+func autoSyncLoop(s *Server) {
+	for {
+		iv, err := readInterval(s.store)
+		if err != nil {
+			time.Sleep(2 * time.Second)
+			continue
+		}
+		if iv <= 0 {
+			time.Sleep(2 * time.Second)
+			continue
+		}
+		time.Sleep(time.Duration(iv) * time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		s.runMu.Lock()
+		res := s.eng.Run(ctx, false)
+		s.runMu.Unlock()
+		_ = s.persistRun(res)
+		cancel()
+	}
+}
+
+func readInterval(st *Store) (int, error) {
+	v, ok, err := st.GetSetting("interval")
+	if err != nil || !ok {
+		return 0, err
+	}
+	var n int
+	if err := json.Unmarshal(v, &n); err != nil {
+		return 0, err
+	}
+	return n, nil
+}
+
+func (s *Server) partialItems(w http.ResponseWriter, r *http.Request) {
+	fragID := "items"
+	var sig struct {
+		Status string `json:"status"`
+		Type   string `json:"type"`
+		Query  string `json:"query"`
+	}
+	_ = datastar.ReadSignals(r, &sig)
+	rows, err := s.store.ListLibrary(sig.Status, sig.Type, sig.Query)
+	if err != nil {
+		http.Error(w, err.Error(), 500)
+		return
+	}
+	// Enrich rows with cached Cinemeta metadata (no live fetches here — the
+	// cache is primed by the detail view and, in demo mode, at startup).
+	for i := range rows {
+		if m, _, ok, _ := s.store.GetMeta(itemMetaKey(rows[i].Item)); ok {
+			rows[i].Year = m.ReleaseInfo
+			rows[i].Rating = m.ImdbRating
+			rows[i].Genres = strings.Join(m.Genres, " · ")
+		}
+	}
+	frag, err := s.render("items", itemsData{Rows: rows, Status: sig.Status, Type: sig.Type, Query: sig.Query})
+	if err != nil {
+		http.Error(w, err.Error(), 500)
+		return
+	}
+	s.patch(w, r, fragID, frag)
+}
+
+// partialDetail renders the item detail modal (rich Cinemeta metadata).
+func (s *Server) partialDetail(w http.ResponseWriter, r *http.Request) {
+	key := r.URL.Query().Get("key")
+	row, ok, err := s.store.GetLibrary(key)
+	if err != nil {
+		http.Error(w, err.Error(), 500)
+		return
+	}
+	if !ok {
+		http.Error(w, "item not found", 404)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	meta, err := cachedMeta(ctx, s.store, row.Item)
+	frag, terr := s.render("detail", detailData{
+		Row: row, Meta: meta, Key: key,
+		HasMeta: err == nil && meta.Name != "",
+	})
+	if terr != nil {
+		http.Error(w, terr.Error(), 500)
+		return
+	}
+	s.patch(w, r, "detail", frag)
+}
+
+// ---- actions ----
+
+type actionsData struct {
+	BothConfigured bool
+}
+
+func (s *Server) partialActions(w http.ResponseWriter, r *http.Request) {
+	fragID := "actions"
+	_, jf := s.eng.Client("jellyfin")
+	_, st := s.eng.Client("stremio")
+	frag, err := s.render("actions", actionsData{BothConfigured: jf && st})
+	if err != nil {
+		http.Error(w, err.Error(), 500)
+		return
+	}
+	s.patch(w, r, fragID, frag)
+}
+
+func (s *Server) runSync(w http.ResponseWriter, r *http.Request) {
+	s.streamRun(w, r, false)
+}
+func (s *Server) runDryRun(w http.ResponseWriter, r *http.Request) {
+	s.streamRun(w, r, true)
+}
+
+func (s *Server) streamRun(w http.ResponseWriter, r *http.Request, dry bool) {
+	sse := datastar.NewSSE(w, r)
+	_ = sse.PatchSignals(mustJSON(map[string]any{"busy": true}))
+	s.runMu.Lock()
+	res := s.eng.Run(r.Context(), dry)
+	s.runMu.Unlock()
+	_ = s.persistRun(res)
+	_ = sse.PatchElements(renderLogs(s, res), datastar.WithModeInner(), datastar.WithSelector("#actions"))
+	_ = sse.PatchElements(s.dashboardFrag(), datastar.WithModeInner(), datastar.WithSelector("#dashboard"))
+	_ = sse.PatchSignals(mustJSON(map[string]any{"busy": false}))
+}
+
+func (s *Server) runPush(w http.ResponseWriter, r *http.Request) {
+	var sig struct {
+		Direction string `json:"direction"`
+		Mode      string `json:"mode"`
+		Confirmed string `json:"confirmed"`
+	}
+	_ = datastar.ReadSignals(r, &sig)
+	target := strings.SplitN(sig.Direction, "->", 2)
+	if len(target) != 2 {
+		http.Error(w, "bad direction", 400)
+		return
+	}
+	tgt, ok := s.eng.Client(target[1])
+	if !ok {
+		http.Error(w, "target not configured", 400)
+		return
+	}
+	kind := "force_monotonic"
+	if sig.Mode == "mirror" {
+		if sig.Confirmed != "OVERWRITE" {
+			s.patch(w, r, "actions", `<div class="warn-box">Mirror requires typing OVERWRITE to confirm.</div>`)
+			return
+		}
+		kind = "mirror"
+	}
+	sse := datastar.NewSSE(w, r)
+	res := &RunResult{StartedAt: time.Now()}
+	// Manual pushes always come from the library (source of truth).
+	s.runMu.Lock()
+	s.eng.pushTarget(r.Context(), tgt, kind, false, res)
+	s.runMu.Unlock()
+	_ = s.persistRun(res)
+	_ = sse.PatchElements(renderLogs(s, res), datastar.WithModeInner(), datastar.WithSelector("#actions"))
+	_ = sse.PatchElements(s.dashboardFrag(), datastar.WithModeInner(), datastar.WithSelector("#dashboard"))
+}
+
+func (s *Server) runTraktImport(w http.ResponseWriter, r *http.Request) {
+	c, ok := s.eng.Client("trakt")
+	if !ok {
+		http.Error(w, "trakt not configured", 400)
+		return
+	}
+	items, err := c.Pull(r.Context())
+	var msg string
+	if err != nil {
+		msg = "✗ trakt import: " + err.Error()
+	} else {
+		s.runMu.Lock()
+		err = s.store.UpsertLibrary("trakt", items)
+		s.runMu.Unlock()
+		if err != nil {
+			msg = "✗ trakt merge: " + err.Error()
+		} else {
+			msg = fmt.Sprintf("✓ trakt import: %d items", len(items))
+		}
+	}
+	s.patch(w, r, "actions", `<div class="log-lines"><div class="line `+lineClass(msg)+`">`+msg+`</div></div>`)
+}
+
+// ---- settings ----
+
+type settingsData struct {
+	Values   map[string]any
+	SigJSON  template.HTML
+	Services []healthStatus
+	Msg      string
+	OK       bool
+}
+
+func (s *Server) partialSettings(w http.ResponseWriter, r *http.Request) {
+	fragID := "settings"
+	settings, _ := s.store.AllSettings()
+	vals := settingsValues(settings)
+	frag, err := s.render("settings", settingsData{
+		Values: vals, SigJSON: sigJSON(vals), Services: s.health(),
+	})
+	if err != nil {
+		http.Error(w, err.Error(), 500)
+		return
+	}
+	s.patch(w, r, fragID, frag)
+}
+
+func (s *Server) saveSettings(w http.ResponseWriter, r *http.Request) {
+	fragID := "settings"
+	var sig map[string]any
+	if err := datastar.ReadSignals(r, &sig); err != nil {
+		http.Error(w, err.Error(), 400)
+		return
+	}
+	sig = flattenSignals(sig)
+	msg, ok := s.applySettings(sig)
+	settings, _ := s.store.AllSettings()
+	vals := settingsValues(settings)
+	frag, err := s.render("settings", settingsData{
+		Values: vals, SigJSON: sigJSON(vals), Services: s.health(), Msg: msg, OK: ok,
+	})
+	if err != nil {
+		http.Error(w, err.Error(), 500)
+		return
+	}
+	s.patch(w, r, fragID, frag)
+}
+
+func (s *Server) applySettings(sig map[string]any) (string, bool) {
+	// Server-side validation (frontend.md §Security).
+	if url, ok := str(sig["jellyfin.url"]); ok && url != "" {
+		if !strings.HasPrefix(url, "http://") && !strings.HasPrefix(url, "https://") {
+			return "jellyfin.url must start with http:// or https://", false
+		}
+	}
+	if v, ok := sig["interval"]; ok {
+		if n, err := intVal(v); err != nil || n < 0 {
+			return "interval must be a non-negative integer", false
+		}
+	}
+	if v, ok := str(sig["theme"]); ok && v != "" {
+		if v != "system" && v != "light" && v != "dark" {
+			return "theme must be system, light or dark", false
+		}
+	}
+	for _, k := range []string{"jellyfin.push", "stremio.push", "sync_progress"} {
+		if v, ok := sig[k]; ok {
+			if _, isB := v.(bool); !isB {
+				return k + " must be true or false", false
+			}
+		}
+	}
+
+	for key := range sig {
+		if !knownSetting(key) {
+			continue
+		}
+		if isBoolSetting(key) {
+			_ = s.store.SetSetting(key, sig[key])
+			continue
+		}
+		if key == "interval" {
+			n, _ := intVal(sig[key])
+			_ = s.store.SetSetting(key, n)
+			continue
+		}
+		_ = s.store.SetSetting(key, strOr(sig[key]))
+	}
+	if _, changed := sig["token"]; changed {
+		s.loadToken()
+	}
+	return "Saved", true
+}
+
+func str(v any) (string, bool) {
+	s, ok := v.(string)
+	return s, ok
+}
+
+func strOr(v any) string {
+	if s, ok := v.(string); ok {
+		return s
+	}
+	return ""
+}
+
+func intVal(v any) (int, error) {
+	switch t := v.(type) {
+	case float64:
+		return int(t), nil
+	case string:
+		var n int
+		_, err := fmt.Sscanf(t, "%d", &n)
+		return n, err
+	case int:
+		return t, nil
+	}
+	return 0, fmt.Errorf("not an int: %v", v)
+}
+
+func knownSetting(key string) bool {
+	switch key {
+	case "jellyfin.url", "jellyfin.api_key", "jellyfin.user_id", "jellyfin.push",
+		"stremio.auth_key", "stremio.push", "trakt.client_id", "trakt.access_token",
+		"sync_progress", "interval", "token", "theme":
+		return true
+	}
+	return false
+}
+
+func isBoolSetting(key string) bool {
+	switch key {
+	case "jellyfin.push", "stremio.push", "sync_progress":
+		return true
+	}
+	return false
+}
+
+// ---- logs ----
+
+func (s *Server) partialLogs(w http.ResponseWriter, r *http.Request) {
+	fragID := "logs"
+	lines := []string{"no runs yet"}
+	if v, ok, _ := s.store.GetSetting("_last_run"); ok {
+		var lr struct {
+			Lines []string
+		}
+		_ = json.Unmarshal(v, &lr)
+		lines = lr.Lines
+	}
+	frag, err := s.render("logs", struct{ Lines []string }{lines})
+	if err != nil {
+		http.Error(w, err.Error(), 500)
+		return
+	}
+	s.patch(w, r, fragID, frag)
+}
+
+// ---- persistence helpers ----
+
+func (s *Server) persistRun(res *RunResult) error {
+	rec := struct {
+		StartedAt string
+		Duration  int64
+		Pulled    int
+		Pushed    int
+		Skipped   int
+		Failed    int
+		Lines     []string
+	}{
+		StartedAt: res.StartedAt.Format(time.RFC3339),
+		Duration:  int64(res.Duration),
+		Pulled:    res.Pulled, Pushed: res.Pushed,
+		Skipped: res.Skipped, Failed: res.Failed,
+		Lines: res.Lines,
+	}
+	return s.store.SetSetting("_last_run", rec)
+}
+
+func (s *Server) dashboardFrag() string {
+	out, err := s.render("dashboard", dashData{
+		Counts: s.counts(), Services: s.health(),
+		LastRun: lastRunTime(s.store),
+		AutoJf:  pushEnabled(mustSettings(s.store), "jellyfin"),
+		AutoSt:  pushEnabled(mustSettings(s.store), "stremio"),
+	})
+	if err != nil {
+		return ""
+	}
+	return out
+}
+
+func renderLogs(s *Server, res *RunResult) string {
+	out, err := s.render("actionsLog", res)
+	if err != nil {
+		return ""
+	}
+	return out
+}
+
+func mustSettings(st *Store) map[string]json.RawMessage {
+	s, _ := st.AllSettings()
+	return s
+}
+
+func lastRunTime(st *Store) string {
+	if v, ok, _ := st.GetSetting("_last_run"); ok {
+		var lr struct{ StartedAt string }
+		_ = json.Unmarshal(v, &lr)
+		return lr.StartedAt
+	}
+	return ""
+}
+
+func mustJSON(v any) []byte {
+	b, _ := json.Marshal(v)
+	return b
+}
+
+func settingsValues(settings map[string]json.RawMessage) map[string]any {
+	out := map[string]any{
+		"jellyfin.push": true, "stremio.push": true, "sync_progress": true,
+		"interval": 0, "theme": "system",
+	}
+	for k, v := range settings {
+		if strings.HasPrefix(k, "_") {
+			continue
+		}
+		var val any
+		_ = json.Unmarshal(v, &val)
+		out[k] = val
+	}
+	return out
+}
+
+func lineClass(line string) string {
+	switch {
+	case strings.HasPrefix(line, "✓"):
+		return "okc"
+	case strings.HasPrefix(line, "✗"):
+		return "er"
+	default:
+		return "sk"
+	}
+}
+
+func srcCell(present bool) string {
+	if present {
+		return "✓"
+	}
+	return "—"
+}
+
+func sigJSON(vals map[string]any) template.HTML {
+	b, _ := json.Marshal(nestSignals(vals))
+	return template.HTML(template.HTMLEscapeString(string(b)))
+}
+
+// nestSignals converts flat dotted keys ("jellyfin.url") into nested objects,
+// matching how Datastar v1.0.2 stores, binds and serializes signals.
+func nestSignals(flat map[string]any) map[string]any {
+	out := map[string]any{}
+	for k, v := range flat {
+		parts := strings.Split(k, ".")
+		cur := out
+		for _, p := range parts[:len(parts)-1] {
+			nxt, ok := cur[p].(map[string]any)
+			if !ok {
+				nxt = map[string]any{}
+				cur[p] = nxt
+			}
+			cur = nxt
+		}
+		cur[parts[len(parts)-1]] = v
+	}
+	return out
+}
+
+// flattenSignals is the inverse of nestSignals: the browser sends nested
+// objects, but the settings API works with flat dotted keys.
+func flattenSignals(nested map[string]any) map[string]any {
+	out := map[string]any{}
+	var walk func(prefix string, m map[string]any)
+	walk = func(prefix string, m map[string]any) {
+		for k, v := range m {
+			key := k
+			if prefix != "" {
+				key = prefix + "." + k
+			}
+			if sub, ok := v.(map[string]any); ok {
+				walk(key, sub)
+			} else {
+				out[key] = v
+			}
+		}
+	}
+	walk("", nested)
+	return out
+}

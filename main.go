@@ -1,0 +1,160 @@
+package main
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"log"
+	"os"
+	"time"
+)
+
+func main() {
+	log.SetFlags(log.Ltime | log.Lmicroseconds)
+	if len(os.Args) < 2 {
+		usage()
+		os.Exit(2)
+	}
+	cmd := os.Args[1]
+	args := os.Args[2:]
+
+	switch cmd {
+	case "sync", "dry-run", "report", "import-trakt", "reset":
+		fs := flag.NewFlagSet(cmd, flag.ExitOnError)
+		db := fs.String("db", defaultDB(), "sqlite database path")
+		dev := fs.Bool("dev", false, "use seeded demo services instead of real ones")
+		fs.Parse(args)
+		runSimple(cmd, *db, *dev)
+	case "push":
+		fs := flag.NewFlagSet("push", flag.ExitOnError)
+		db := fs.String("db", defaultDB(), "sqlite database path")
+		dev := fs.Bool("dev", false, "use seeded demo services instead of real ones")
+		mirror := fs.Bool("mirror", false, "destructive mirror (may unwatch)")
+		fs.Parse(args)
+		rest := fs.Args()
+		if len(rest) != 2 {
+			fmt.Fprintln(os.Stderr, "usage: watch-sync push <from> <to> [--mirror]")
+			os.Exit(2)
+		}
+		runPush(*db, rest[0], rest[1], *mirror, *dev)
+	case "serve":
+		fs := flag.NewFlagSet("serve", flag.ExitOnError)
+		db := fs.String("db", defaultDB(), "sqlite database path")
+		addr := fs.String("addr", "127.0.0.1:7331", "listen address")
+		dev := fs.Bool("dev", false, "use seeded demo services instead of real ones")
+		fs.Parse(args)
+		runServe(*db, *addr, *dev)
+	case "help", "-h", "--help":
+		usage()
+	default:
+		fmt.Fprintf(os.Stderr, "unknown command %q\n\n", cmd)
+		usage()
+		os.Exit(2)
+	}
+}
+
+func defaultDB() string {
+	if v := os.Getenv("WATCH_SYNC_DB"); v != "" {
+		return v
+	}
+	return "watch-sync.db"
+}
+
+func newEngine(dbPath string, dev bool) (*Engine, *Store, error) {
+	st, err := OpenStore(dbPath)
+	if err != nil {
+		return nil, nil, err
+	}
+	eng := &Engine{Store: st}
+	eng.Client = makeClientFunc(st, dev)
+	return eng, st, nil
+}
+
+func runSimple(cmd, dbPath string, dev bool) {
+	eng, st, err := newEngine(dbPath, dev)
+	if err != nil {
+		log.Fatalf("open %s: %v", dbPath, err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+
+	switch cmd {
+	case "reset":
+		if err := st.Reset(); err != nil {
+			log.Fatalf("reset: %v", err)
+		}
+		fmt.Println("reset: cleared synced_items + library_items (settings kept)")
+		return
+	case "report":
+		rows, err := st.ListLibrary("", "", "")
+		if err != nil {
+			log.Fatalf("report: %v", err)
+		}
+		for _, r := range rows {
+			fmt.Printf("%s | %s | %s\n", r.Type, r.Title, r.ProviderID)
+		}
+		fmt.Printf("%d items\n", len(rows))
+		return
+	case "sync", "dry-run":
+		res := eng.Run(ctx, cmd == "dry-run")
+		eng.log(res)
+		fmt.Printf("done in %s: pulled=%d pushed=%d skipped=%d failed=%d\n",
+			res.Duration.Round(0), res.Pulled, res.Pushed, res.Skipped, res.Failed)
+	case "import-trakt":
+		c, ok := eng.Client("trakt")
+		if !ok {
+			log.Fatalf("trakt not configured (see settings in the UI)")
+		}
+		items, err := c.Pull(ctx)
+		if err != nil {
+			log.Fatalf("trakt import: %v", err)
+		}
+		if err := st.UpsertLibrary("trakt", items); err != nil {
+			log.Fatalf("trakt merge: %v", err)
+		}
+		fmt.Printf("imported %d trakt items\n", len(items))
+	}
+}
+
+func runPush(dbPath, from, to string, mirror, dev bool) {
+	eng, st, err := newEngine(dbPath, dev)
+	if err != nil {
+		log.Fatalf("open %s: %v", dbPath, err)
+	}
+	defer st.Close()
+	target, ok := eng.Client(to)
+	if !ok {
+		log.Fatalf("target %q not configured", to)
+	}
+	if from != "library" {
+		// Manual pushes always come from the app's library (§7): the UI
+		// refreshes first, then pushes. "from" is accepted for parity with
+		// the CLI contract but the source of truth is the library.
+		fmt.Printf("note: manual push always uses the merged library (source of truth)\n")
+	}
+	kind := "force_monotonic"
+	if mirror {
+		kind = "mirror"
+	}
+	res := &RunResult{StartedAt: time.Now()}
+	eng.pushTarget(context.Background(), target, kind, false, res)
+	eng.log(res)
+	fmt.Printf("done in %s: pushed=%d failed=%d\n", res.Duration, res.Pushed, res.Failed)
+}
+
+func usage() {
+	fmt.Print(`watch-sync — personal media watch sync
+
+Usage:
+  watch-sync sync          pull all sources, run enabled auto-push (forward-only)
+  watch-sync dry-run       show pending changes only
+  watch-sync report        emit the merged watch/collection report
+  watch-sync import-trakt  one-shot Trakt history import
+  watch-sync push <from> <to> [--mirror]   manual push (--mirror is destructive)
+  watch-sync serve         start the local PWA web UI (config surface)
+  watch-sync reset         clear synced_items + library_items (keeps settings)
+
+Flags:  -db <path>   sqlite database (default: $WATCH_SYNC_DB or ./watch-sync.db)
+        -dev         use seeded demo services (no real credentials needed)
+`)
+}

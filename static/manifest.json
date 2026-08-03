@@ -1,0 +1,12 @@
+{
+  "name": "watch-sync",
+  "short_name": "watch-sync",
+  "description": "Personal media watch sync",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0f1115",
+  "theme_color": "#3b82f6",
+  "icons": [
+    { "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }
+  ]
+}

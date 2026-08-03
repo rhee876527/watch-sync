@@ -1,0 +1,325 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// Jellyfin client (PRD §6.1). Read via /Users/{id}/Items with
+// Fields=ProviderIds,UserData; write via PlayedItems + UpdateItemUserData.
+// An internal index (imdb key → Jellyfin item id) is built on Pull and used
+// by writes; it lazy-loads if a push runs without a preceding pull.
+type Jellyfin struct {
+	URL, APIKey, UserID string
+
+	client  *http.Client
+	idx     map[string]jfItem
+	playing map[string]bool // Jellyfin item ids with an active session
+	shows   map[string]showInfo
+}
+
+type jfItem struct {
+	id     string
+	kind   MediaType
+	season int
+	ep     int
+}
+
+type showInfo struct {
+	imdb  string
+	title string
+}
+
+func (j *Jellyfin) Name() string { return "jellyfin" }
+func (j *Jellyfin) Configured() bool {
+	return j.URL != "" && j.APIKey != ""
+}
+
+func (j *Jellyfin) Health(ctx context.Context) error {
+	var info struct {
+		Version string `json:"Version"`
+	}
+	_, err := j.do(ctx, http.MethodGet, "/System/Info/Public", &info)
+	return err
+}
+
+func (j *Jellyfin) do(ctx context.Context, method, path string, out any) (*http.Response, error) {
+	if j.client == nil {
+		j.client = &http.Client{Timeout: 30 * time.Second}
+	}
+	req, err := http.NewRequestWithContext(ctx, method, j.URL+path, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("X-Emby-Token", j.APIKey)
+	resp, err := j.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode >= 300 {
+		resp.Body.Close()
+		return resp, fmt.Errorf("jellyfin %s %s: HTTP %d", method, path, resp.StatusCode)
+	}
+	if out != nil {
+		defer resp.Body.Close()
+		return resp, json.NewDecoder(resp.Body).Decode(out)
+	}
+	return resp, nil
+}
+
+func (j *Jellyfin) resolveUser(ctx context.Context) error {
+	if j.UserID != "" {
+		return nil
+	}
+	var me struct {
+		ID string `json:"Id"`
+	}
+	_, err := j.do(ctx, http.MethodGet, "/Users/Me", &me)
+	if err != nil {
+		return err
+	}
+	j.UserID = me.ID
+	return nil
+}
+
+// load builds the imdb→item index, the session guard, and returns all items.
+func (j *Jellyfin) load(ctx context.Context) ([]Item, error) {
+	if j.idx == nil {
+		j.idx = map[string]jfItem{}
+		j.shows = map[string]showInfo{}
+	}
+	if j.playing == nil {
+		j.playing = map[string]bool{}
+	}
+
+	if err := j.resolveUser(ctx); err != nil {
+		return nil, err
+	}
+
+	// Session guard: any item currently playing is skipped for progress writes.
+	var sessions []struct {
+		NowPlayingItem struct {
+			ID string `json:"Id"`
+		} `json:"NowPlayingItem"`
+	}
+	if _, err := j.do(ctx, http.MethodGet,
+		"/Sessions?ActiveWithinSeconds=0", &sessions); err == nil {
+		for _, s := range sessions {
+			if s.NowPlayingItem.ID != "" {
+				j.playing[s.NowPlayingItem.ID] = true
+			}
+		}
+	}
+
+	var items []Item
+	startIndex := 0
+	for {
+		q := url.Values{}
+		q.Set("Recursive", "true")
+		q.Set("IncludeItemTypes", "Movie,Series,Episode")
+		q.Set("Fields", "ProviderIds,UserData")
+		q.Set("Limit", "200")
+		q.Set("StartIndex", strconv.Itoa(startIndex))
+		var page struct {
+			Items            []jfEntry `json:"Items"`
+			TotalRecordCount int       `json:"TotalRecordCount"`
+		}
+		if _, err := j.do(ctx, http.MethodGet, "/Users/"+j.UserID+"/Items?"+q.Encode(), &page); err != nil {
+			return items, err
+		}
+		for _, e := range page.Items {
+			if it, ok := j.entryToItem(ctx, e); ok {
+				items = append(items, it)
+			}
+		}
+		startIndex += len(page.Items)
+		if len(page.Items) == 0 || startIndex >= page.TotalRecordCount {
+			break
+		}
+	}
+	return items, nil
+}
+
+func (j *Jellyfin) Pull(ctx context.Context) ([]Item, error) {
+	return j.load(ctx)
+}
+
+type jfEntry struct {
+	ID                string `json:"Id"`
+	Type              string `json:"Type"`
+	Name              string `json:"Name"`
+	SeriesName        string `json:"SeriesName"`
+	SeriesID          string `json:"SeriesId"`
+	IndexNumber       *int   `json:"IndexNumber"`
+	ParentIndexNumber *int   `json:"ParentIndexNumber"`
+	RunTimeTicks      *int64 `json:"RunTimeTicks"`
+	ProviderIds       struct {
+		Imdb string `json:"Imdb"`
+	} `json:"ProviderIds"`
+	UserData struct {
+		Played                bool   `json:"Played"`
+		PlaybackPositionTicks int64  `json:"PlaybackPositionTicks"`
+		LastPlayedDate        string `json:"LastPlayedDate"`
+	} `json:"UserData"`
+}
+
+// entryToItem converts a Jellyfin entry to the common model, resolving the
+// IMDb id (episodes need the show's IMDb id) and indexing the item for writes.
+func (j *Jellyfin) entryToItem(ctx context.Context, e jfEntry) (Item, bool) {
+	title := e.Name
+	var key string
+	var it Item
+	var jfid jfItem
+
+	switch e.Type {
+	case "Movie":
+		if e.ProviderIds.Imdb == "" {
+			return it, false
+		}
+		key = "movie:" + e.ProviderIds.Imdb
+		jfid = jfItem{id: e.ID, kind: Movie}
+		it = Item{ProviderID: e.ProviderIds.Imdb, Type: Movie, Title: title}
+	case "Series":
+		if e.ProviderIds.Imdb == "" {
+			return it, false
+		}
+		key = "series:" + e.ProviderIds.Imdb
+		jfid = jfItem{id: e.ID, kind: Series}
+		it = Item{ProviderID: e.ProviderIds.Imdb, Type: Series, Title: title}
+		j.shows[e.ID] = showInfo{imdb: e.ProviderIds.Imdb, title: title}
+	case "Episode":
+		show, ok := j.showImdb(ctx, e.SeriesID)
+		if !ok {
+			return it, false
+		}
+		if e.IndexNumber == nil || e.ParentIndexNumber == nil {
+			return it, false
+		}
+		s, ep := *e.ParentIndexNumber, *e.IndexNumber
+		key = "episode:" + show.imdb + ":" + itoa(s) + ":" + itoa(ep)
+		jfid = jfItem{id: e.ID, kind: Episode, season: s, ep: ep}
+		it = Item{ProviderID: show.imdb, Type: Episode, Title: show.title,
+			Season: &s, Episode: &ep}
+	default:
+		return it, false
+	}
+
+	it.Watched = e.UserData.Played
+	if e.UserData.LastPlayedDate != "" {
+		if t, err := time.Parse(time.RFC3339, e.UserData.LastPlayedDate); err == nil {
+			it.LastPlayedAt = t
+			if it.Watched {
+				it.WatchedAt = t
+			}
+		}
+	}
+	if e.UserData.PlaybackPositionTicks > 0 {
+		ms := e.UserData.PlaybackPositionTicks / 10000 // 1 tick = 100ns
+		it.PositionMS = &ms
+	}
+	if e.RunTimeTicks != nil {
+		ms := *e.RunTimeTicks / 10000
+		it.DurationMS = &ms
+	}
+	it.PosterURL = j.URL + "/Items/" + e.ID + "/Images/Primary?api_key=" + url.QueryEscape(j.APIKey)
+
+	j.idx[key] = jfid
+	return it, true
+}
+
+func (j *Jellyfin) showImdb(ctx context.Context, seriesID string) (showInfo, bool) {
+	if s, ok := j.shows[seriesID]; ok {
+		return s, true
+	}
+	var se struct {
+		ID          string `json:"Id"`
+		Name        string `json:"Name"`
+		ProviderIds struct {
+			Imdb string `json:"Imdb"`
+		} `json:"ProviderIds"`
+	}
+	if _, err := j.do(ctx, http.MethodGet, "/Users/"+j.UserID+"/Items/"+seriesID+"?Fields=ProviderIds", &se); err != nil {
+		return showInfo{}, false
+	}
+	if se.ProviderIds.Imdb == "" {
+		return showInfo{}, false
+	}
+	si := showInfo{imdb: se.ProviderIds.Imdb, title: se.Name}
+	j.shows[seriesID] = si
+	return si, true
+}
+
+// find locates the Jellyfin item id for a library item, loading the index if
+// needed (standalone push without a preceding pull).
+func (j *Jellyfin) find(ctx context.Context, it Item) (string, bool) {
+	if j.idx == nil {
+		if _, err := j.load(ctx); err != nil {
+			return "", false
+		}
+	}
+	if v, ok := j.idx[it.Key()]; ok {
+		return v.id, true
+	}
+	// Episodes/series stored under different keys could still be missing;
+	// strict skip (PRD §6.2-like): absent items are logged and retried.
+	return "", false
+}
+
+func (j *Jellyfin) MarkWatched(ctx context.Context, it Item) error {
+	id, ok := j.find(ctx, it)
+	if !ok {
+		return fmt.Errorf("item not in Jellyfin library")
+	}
+	_, err := j.do(ctx, http.MethodPost, "/Users/"+j.UserID+"/PlayedItems/"+id, nil)
+	return err
+}
+
+func (j *Jellyfin) WriteProgress(ctx context.Context, it Item) error {
+	id, ok := j.find(ctx, it)
+	if !ok {
+		return fmt.Errorf("item not in Jellyfin library")
+	}
+	if j.playing[id] {
+		return fmt.Errorf("item is playing in an active Jellyfin session")
+	}
+	var posTicks int64
+	if it.PositionMS != nil {
+		posTicks = *it.PositionMS * 10000
+	}
+	body := map[string]any{
+		"Played":                it.Watched,
+		"PlaybackPositionTicks": posTicks,
+	}
+	if !it.LastPlayedAt.IsZero() {
+		body["LastPlayedDate"] = it.LastPlayedAt.UTC().Format(time.RFC3339)
+	}
+	raw, _ := json.Marshal(body)
+	return j.postJSON(ctx, "/UserItems/"+id+"/UserData", raw)
+}
+
+func (j *Jellyfin) postJSON(ctx context.Context, path string, body []byte) error {
+	if j.client == nil {
+		j.client = &http.Client{Timeout: 30 * time.Second}
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, j.URL+path, strings.NewReader(string(body)))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("X-Emby-Token", j.APIKey)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := j.client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		return fmt.Errorf("jellyfin POST %s: HTTP %d", path, resp.StatusCode)
+	}
+	return nil
+}

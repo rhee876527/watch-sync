@@ -1,0 +1,457 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"html"
+	"net/http"
+	"net/url"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// All metadata sources are overridable in tests.
+var (
+	cinemetaAPI      = "https://v3-cinemeta.strem.io"
+	tvmazeAPI        = "https://api.tvmaze.com"
+	wikidataQueryAPI = "https://query.wikidata.org"
+	agregarrAPI      = "https://api.agregarr.org"
+)
+
+// sharedTransport reuses connections across requests so per-source clients
+// don't leave idle sockets open (the TVmaze docs explicitly ask for this).
+var sharedTransport = &http.Transport{
+	Proxy:               http.ProxyFromEnvironment,
+	MaxIdleConns:        10,
+	MaxIdleConnsPerHost: 4,
+	IdleConnTimeout:     60 * time.Second,
+}
+
+func newClient(timeout time.Duration) *http.Client {
+	return &http.Client{Timeout: timeout, Transport: sharedTransport}
+}
+
+// userAgent is sent to public APIs that require a meaningful one.
+const userAgent = "scrobble/0.1 (local personal scrobble app)"
+
+// CinMeta is a slice of Stremio's public Cinemeta metadata (movie or series).
+// It is purely cosmetic: sync correctness never depends on it.
+type CinMeta struct {
+	ID          string   `json:"id"`
+	Name        string   `json:"name"`
+	Type        string   `json:"type"`
+	Poster      string   `json:"poster"`
+	Background  string   `json:"background"`
+	Logo        string   `json:"logo"`
+	Description string   `json:"description"`
+	ReleaseInfo string   `json:"releaseInfo"` // "1994" or "2008-2013"
+	Released    string   `json:"released"`
+	Runtime     string   `json:"runtime"`
+	ImdbRating  string   `json:"imdbRating"`
+	Genres      []string `json:"genres"`
+	Cast        []string `json:"cast"`
+	Director    []string `json:"director"`
+}
+
+func itemMetaType(it Item) string {
+	if it.Type == Movie {
+		return "movie"
+	}
+	return "series" // episodes and series share the series record
+}
+
+func itemMetaKey(it Item) string { return itemMetaType(it) + ":" + it.ProviderID }
+
+// fetchCinemeta GETs v3-cinemeta.strem.io/meta/{type}/{id}.json (public, no
+// auth) and flattens cast to names. Per the Stremio addon protocol, the
+// "meta" field may be a single object or an array, so both are accepted.
+func fetchCinemeta(ctx context.Context, mtype, id string) (CinMeta, error) {
+	u := fmt.Sprintf("%s/meta/%s/%s.json", cinemetaAPI, url.PathEscape(mtype), url.PathEscape(id))
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return CinMeta{}, err
+	}
+	resp, err := newClient(15 * time.Second).Do(req)
+	if err != nil {
+		return CinMeta{}, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return CinMeta{}, fmt.Errorf("cinemeta %s: HTTP %d", mtype, resp.StatusCode)
+	}
+	var raw struct {
+		Meta json.RawMessage `json:"meta"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&raw); err != nil {
+		return CinMeta{}, err
+	}
+	type castMeta struct {
+		CinMeta
+		Cast []struct {
+			Name string `json:"name"`
+		} `json:"cast"`
+	}
+	apply := func(cm castMeta) (CinMeta, error) {
+		if cm.ID == "" && cm.Name == "" {
+			return CinMeta{}, errors.New("cinemeta: empty meta")
+		}
+		m := cm.CinMeta
+		for _, c := range cm.Cast {
+			if c.Name != "" {
+				m.Cast = append(m.Cast, c.Name)
+			}
+		}
+		return m, nil
+	}
+	trimmed := bytes.TrimSpace(raw.Meta)
+	if len(trimmed) > 0 && trimmed[0] == '[' {
+		var arr []castMeta
+		if err := json.Unmarshal(trimmed, &arr); err != nil {
+			return CinMeta{}, err
+		}
+		if len(arr) == 0 {
+			return CinMeta{}, errors.New("cinemeta: empty meta")
+		}
+		return apply(arr[0])
+	}
+	var cm castMeta
+	if err := json.Unmarshal(trimmed, &cm); err != nil {
+		return CinMeta{}, err
+	}
+	return apply(cm)
+}
+
+// cachedMeta returns metadata for an item, refreshing from the metadata chain
+// (Cinemeta → TVmaze → Wikidata) when the local cache is missing or older than
+// a day. A stale cache is the last-resort fallback if every source fails, so
+// the UI degrades gracefully offline.
+func cachedMeta(ctx context.Context, st *Store, it Item) (CinMeta, error) {
+	key := itemMetaKey(it)
+	if m, t, ok, err := st.GetMeta(key); err == nil && ok && time.Since(t) < 24*time.Hour {
+		return m, nil
+	}
+	m, err := fetchMetadata(ctx, it)
+	if err != nil {
+		if cached, _, ok, _ := st.GetMeta(key); ok {
+			return cached, nil
+		}
+		return CinMeta{}, err
+	}
+	_ = st.SetMeta(key, m)
+	return m, nil
+}
+
+// fetchMetadata tries Cinemeta first, then TVmaze (series only), then
+// Wikidata, returning the first source that yields usable data. Every source
+// is public and keyless, so nothing depends on optional clients or keys.
+// Wikidata lacks an IMDb rating, so that one field is filled afterwards from
+// the keyless agregarr ratings proxy when it is empty.
+func fetchMetadata(ctx context.Context, it Item) (CinMeta, error) {
+	mtype := itemMetaType(it)
+	m, err := fetchCinemeta(ctx, mtype, it.ProviderID)
+	if err != nil || m.empty() {
+		if mtype == "series" {
+			m, err = fetchTVmaze(ctx, it.ProviderID)
+		}
+		if err != nil || m.empty() {
+			m, err = fetchWikidata(ctx, mtype, it.ProviderID)
+			if err != nil || m.empty() {
+				if err != nil {
+					return CinMeta{}, err
+				}
+				return CinMeta{}, errors.New("metadata: no source returned data")
+			}
+		}
+	}
+	if m.ImdbRating == "" {
+		if r, rerr := fetchAgregarrRating(ctx, it.ProviderID); rerr == nil {
+			m.ImdbRating = r
+		}
+	}
+	return m, nil
+}
+
+// fetchAgregarrRating asks the keyless agregarr proxy (backed by IMDb's
+// official title.ratings dataset) for an item's IMDb rating.
+func fetchAgregarrRating(ctx context.Context, imdbID string) (string, error) {
+	u := fmt.Sprintf("%s/api/ratings?id=%s", agregarrAPI, url.QueryEscape(imdbID))
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("User-Agent", userAgent)
+	resp, err := newClient(15 * time.Second).Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("agregarr: HTTP %d", resp.StatusCode)
+	}
+	var out []struct {
+		ImdbID string   `json:"imdbId"`
+		Rating *float64 `json:"rating"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return "", err
+	}
+	for _, r := range out {
+		if r.ImdbID == imdbID && r.Rating != nil && *r.Rating > 0 {
+			return fmt.Sprintf("%.1f", *r.Rating), nil
+		}
+	}
+	return "", errors.New("agregarr: no rating for " + imdbID)
+}
+
+func (m CinMeta) empty() bool { return m.ID == "" && m.Name == "" }
+
+// fetchTVmaze looks a series up by IMDb ID via api.tvmaze.com (public, no
+// auth, rate-limited to "at least 20 calls every 10 seconds" per IP). TVmaze
+// only covers TV, so movies skip this step. A 429 is retried once with a
+// short pause, per the TVmaze API docs.
+func fetchTVmaze(ctx context.Context, imdbID string) (CinMeta, error) {
+	u := fmt.Sprintf("%s/lookup/shows?imdb=%s", tvmazeAPI, url.QueryEscape(imdbID))
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return CinMeta{}, err
+	}
+	req.Header.Set("User-Agent", userAgent)
+	client := newClient(15 * time.Second)
+	var resp *http.Response
+	for attempt := 0; attempt < 2; attempt++ {
+		resp, err = client.Do(req)
+		if err == nil && resp.StatusCode == http.StatusTooManyRequests {
+			resp.Body.Close()
+			time.Sleep(2 * time.Second)
+			continue
+		}
+		break
+	}
+	if err != nil {
+		return CinMeta{}, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return CinMeta{}, fmt.Errorf("tvmaze lookup: HTTP %d", resp.StatusCode)
+	}
+	var show struct {
+		ID        int      `json:"id"`
+		Name      string   `json:"name"`
+		Summary   string   `json:"summary"`
+		Genres    []string `json:"genres"`
+		Premiered string   `json:"premiered"`
+		Ended     string   `json:"ended"`
+		Rating    struct {
+			Average float64 `json:"average"`
+		} `json:"rating"`
+		Image struct {
+			Medium   string `json:"medium"`
+			Original string `json:"original"`
+		} `json:"image"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&show); err != nil {
+		return CinMeta{}, err
+	}
+	if show.ID == 0 && show.Name == "" {
+		return CinMeta{}, errors.New("tvmaze: empty show")
+	}
+	m := CinMeta{
+		ID:          imdbID,
+		Name:        show.Name,
+		Type:        "series",
+		Genres:      show.Genres,
+		Description: stripHTML(show.Summary),
+		Poster:      show.Image.Medium,
+	}
+	if m.Poster == "" {
+		m.Poster = show.Image.Original
+	}
+	if show.Rating.Average > 0 {
+		m.ImdbRating = fmt.Sprintf("%.1f", show.Rating.Average)
+	}
+	if len(show.Premiered) >= 4 {
+		if len(show.Ended) >= 4 {
+			m.ReleaseInfo = show.Premiered[:4] + "-" + show.Ended[:4]
+		} else {
+			m.ReleaseInfo = show.Premiered[:4]
+		}
+	}
+	if cast, err := fetchTVmazeCast(ctx, show.ID); err == nil {
+		m.Cast = cast
+	}
+	return m, nil
+}
+
+func fetchTVmazeCast(ctx context.Context, showID int) ([]string, error) {
+	u := fmt.Sprintf("%s/shows/%d/cast", tvmazeAPI, showID)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", userAgent)
+	resp, err := newClient(15 * time.Second).Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("tvmaze cast: HTTP %d", resp.StatusCode)
+	}
+	var cast []struct {
+		Person struct {
+			Name string `json:"name"`
+		} `json:"person"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&cast); err != nil {
+		return nil, err
+	}
+	var names []string
+	for _, c := range cast {
+		if c.Person.Name != "" {
+			names = append(names, c.Person.Name)
+		}
+	}
+	return names, nil
+}
+
+// fetchWikidata looks an item up by IMDb ID (property P345) via Wikidata's
+// public SPARQL endpoint. Keyless and very stable, but Wikidata carries no
+// IMDb rating, so ImdbRating stays empty here.
+func fetchWikidata(ctx context.Context, mtype, imdbID string) (CinMeta, error) {
+	q := `SELECT ?item ?itemLabel ?desc ?releasedate ?runtime ?runtimeUnit ?poster
+  (GROUP_CONCAT(DISTINCT ?genreLabel; SEPARATOR="|") AS ?genres)
+  (GROUP_CONCAT(DISTINCT ?actorLabel; SEPARATOR="|") AS ?cast)
+WHERE {
+  ?item wdt:P345 "` + imdbID + `" .
+  OPTIONAL { ?item wdt:P577 ?releasedate . }
+  OPTIONAL {
+    ?item p:P2047 ?durStmt .
+    ?durStmt ps:P2047 ?runtime .
+    ?durStmt psv:P2047/wikibase:quantityUnit ?runtimeUnit .
+  }
+  OPTIONAL { ?item rdfs:label ?itemLabel . FILTER(LANG(?itemLabel) = "en") }
+  OPTIONAL { ?item schema:description ?desc . FILTER(LANG(?desc) = "en") }
+  OPTIONAL { ?item wdt:P136 ?genre . OPTIONAL { ?genre rdfs:label ?genreLabel . FILTER(LANG(?genreLabel) = "en") } }
+  OPTIONAL { ?item wdt:P161 ?actor . OPTIONAL { ?actor rdfs:label ?actorLabel . FILTER(LANG(?actorLabel) = "en") } }
+  OPTIONAL { ?item wdt:P18 ?poster . }
+}
+GROUP BY ?item ?itemLabel ?desc ?releasedate ?runtime ?runtimeUnit ?poster
+LIMIT 1`
+	u := fmt.Sprintf("%s/sparql?query=%s&format=json", wikidataQueryAPI, url.QueryEscape(q))
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return CinMeta{}, err
+	}
+	req.Header.Set("Accept", "application/sparql-results+json")
+	req.Header.Set("User-Agent", userAgent)
+	client := &http.Client{Timeout: 20 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return CinMeta{}, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return CinMeta{}, fmt.Errorf("wikidata: HTTP %d", resp.StatusCode)
+	}
+	var out struct {
+		Results struct {
+			Bindings []map[string]struct {
+				Type  string `json:"type"`
+				Value string `json:"value"`
+			} `json:"bindings"`
+		} `json:"results"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return CinMeta{}, err
+	}
+	if len(out.Results.Bindings) == 0 {
+		return CinMeta{}, errors.New("wikidata: no item for " + imdbID)
+	}
+	row := out.Results.Bindings[0]
+	val := func(k string) string {
+		if v, ok := row[k]; ok {
+			return v.Value
+		}
+		return ""
+	}
+	m := CinMeta{
+		ID:          imdbID,
+		Type:        mtype,
+		Name:        val("itemLabel"),
+		Description: val("desc"),
+	}
+	if m.Name == "" {
+		return CinMeta{}, errors.New("wikidata: empty item")
+	}
+	m.ReleaseInfo = yearOf(val("releasedate"))
+	m.Runtime = formatRuntime(val("runtime"), val("runtimeUnit"))
+	m.Genres = splitPipe(val("genres"))
+	m.Cast = splitPipe(val("cast"))
+	if len(m.Cast) > 12 {
+		m.Cast = m.Cast[:12]
+	}
+	if f := val("poster"); f != "" {
+		m.Poster = "https://commons.wikimedia.org/wiki/Special:FilePath/" + url.PathEscape(base(f)) + "?width=500"
+	}
+	return m, nil
+}
+
+var tagRe = regexp.MustCompile(`<[^>]*>`)
+
+func stripHTML(s string) string {
+	s = tagRe.ReplaceAllString(s, " ")
+	s = html.UnescapeString(s)
+	return strings.TrimSpace(strings.Join(strings.Fields(s), " "))
+}
+
+func base(p string) string {
+	if i := strings.LastIndex(p, "/"); i >= 0 {
+		return p[i+1:]
+	}
+	return p
+}
+
+func yearOf(iso string) string {
+	if len(iso) >= 4 {
+		return iso[:4]
+	}
+	return ""
+}
+
+// formatRuntime converts a Wikidata P2047 duration to "Xh YYm". The property
+// allows a wide range of units (second/minute/hour/day/week/month/year/...,
+// see the property's allowed-units constraint), so the unit QID returned by
+// the SPARQL query is used; unknown units yield no runtime.
+func formatRuntime(value, unit string) string {
+	n, err := strconv.ParseFloat(value, 64)
+	if err != nil || n <= 0 {
+		return ""
+	}
+	var min float64
+	switch base(unit) {
+	case "Q11574": // second
+		min = n / 60
+	case "Q7727": // minute
+		min = n
+	case "Q25235": // hour
+		min = n * 60
+	default:
+		return ""
+	}
+	return fmt.Sprintf("%dh %02dm", int(min)/60, int(min)%60)
+}
+
+func splitPipe(s string) []string {
+	var out []string
+	for _, p := range strings.Split(s, "|") {
+		if p = strings.TrimSpace(p); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
