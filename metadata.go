@@ -90,22 +90,18 @@ func fetchCinemeta(ctx context.Context, mtype, id string) (CinMeta, error) {
 	if err := json.NewDecoder(resp.Body).Decode(&raw); err != nil {
 		return CinMeta{}, err
 	}
+	// Cinemeta's cast field varies in shape: plain strings on the live API,
+	// and {name} objects in some mirrors, so both are accepted.
 	type castMeta struct {
 		CinMeta
-		Cast []struct {
-			Name string `json:"name"`
-		} `json:"cast"`
+		Cast json.RawMessage `json:"cast"`
 	}
 	apply := func(cm castMeta) (CinMeta, error) {
 		if cm.ID == "" && cm.Name == "" {
 			return CinMeta{}, errors.New("cinemeta: empty meta")
 		}
 		m := cm.CinMeta
-		for _, c := range cm.Cast {
-			if c.Name != "" {
-				m.Cast = append(m.Cast, c.Name)
-			}
-		}
+		m.Cast = flattenCinemetaCast(cm.Cast)
 		return m, nil
 	}
 	trimmed := bytes.TrimSpace(raw.Meta)
@@ -489,6 +485,38 @@ func formatRuntime(value, unit string) string {
 		return ""
 	}
 	return fmt.Sprintf("%dh %02dm", int(min)/60, int(min)%60)
+}
+
+// flattenCinemetaCast normalizes Cinemeta's cast field, which is either an
+// array of plain names or an array of {name} objects, into a name list.
+func flattenCinemetaCast(raw json.RawMessage) []string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil
+	}
+	if len(trimmed) > 0 && trimmed[0] == '"' {
+		var one string
+		if json.Unmarshal(trimmed, &one) == nil && one != "" {
+			return []string{one}
+		}
+		return nil
+	}
+	var names []string
+	if err := json.Unmarshal(trimmed, &names); err == nil {
+		return names
+	}
+	names = nil
+	var objects []struct {
+		Name string `json:"name"`
+	}
+	if err := json.Unmarshal(trimmed, &objects); err == nil {
+		for _, o := range objects {
+			if o.Name != "" {
+				names = append(names, o.Name)
+			}
+		}
+	}
+	return names
 }
 
 func splitPipe(s string) []string {

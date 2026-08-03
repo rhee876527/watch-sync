@@ -72,7 +72,7 @@ func TestFetchCinemeta(t *testing.T) {
 			"description":"Two imprisoned men bond over a number of years.",
 			"releaseInfo":"1994","imdbRating":"9.3","runtime":"2h 22min",
 			"genres":["Drama"],"poster":"https://x/p.jpg","background":"https://x/b.jpg",
-			"cast":[{"name":"Tim Robbins"},{"name":"Morgan Freeman"}],"director":["Frank Darabont"]}}`))
+			"cast":["Tim Robbins","Morgan Freeman"],"director":["Frank Darabont"]}}`))
 	})
 	m, err := fetchCinemeta(context.Background(), "movie", "tt0111161")
 	if err != nil {
@@ -347,5 +347,20 @@ func TestFetchCinemetaArrayForm(t *testing.T) {
 	}
 	if m.Name != "Array Form" {
 		t.Fatalf("array form not handled: %+v", m)
+	}
+}
+
+func TestFetchCinemetaCastObjectForm(t *testing.T) {
+	testCinemetaServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"meta":{"id":"tt0111161","name":"Object Cast","type":"movie",
+			"cast":[{"name":"Tim Robbins"},{"name":"Morgan Freeman"}]}}`))
+	})
+	m, err := fetchCinemeta(context.Background(), "movie", "tt0111161")
+	if err != nil {
+		t.Fatalf("fetch: %v", err)
+	}
+	if len(m.Cast) != 2 || m.Cast[0] != "Tim Robbins" {
+		t.Fatalf("object cast not flattened: %v", m.Cast)
 	}
 }
