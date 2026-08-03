@@ -65,6 +65,14 @@ func newEngine(dbPath string, dev bool) (*Engine, *Store, error) {
 	if err != nil {
 		return nil, nil, err
 	}
+	if dev {
+		// -dev is a scratch mode: drop the static-meta cache so every run
+		// refetches metadata fresh (the serve path clears it in runServe).
+		if err := st.ClearMetaCache(); err != nil {
+			st.Close()
+			return nil, nil, fmt.Errorf("clear meta cache: %w", err)
+		}
+	}
 	eng := &Engine{Store: st}
 	eng.Client = makeClientFunc(st, dev)
 	return eng, st, nil
