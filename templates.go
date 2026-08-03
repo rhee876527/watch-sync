@@ -28,30 +28,8 @@ const fragTemplates = `
 {{end}}
 
 {{define "items"}}
-<div class="filters">
-  <select data-bind="status" data-on:change="@get('/partials/items')">
-    <option value="">status: all</option>
-    <option value="pending">status: pending</option>
-    <option value="synced">status: synced</option>
-    <option value="failed">status: failed</option>
-    <option value="skipped">status: skipped</option>
-  </select>
-  <select data-bind="type" data-on:change="@get('/partials/items')">
-    <option value="">type: all</option>
-    <option value="movie">type: movie</option>
-    <option value="series">type: series</option>
-    <option value="episode">type: episode</option>
-  </select>
-  <input type="text" data-bind="query" placeholder="search title…"
-    data-on:input__debounce.300ms="@get('/partials/items')" data-on:change="@get('/partials/items')">
-</div>
-<table>
-  <thead><tr>
-    <th></th><th>Title</th><th>Type</th><th>Jellyfin</th><th>Stremio</th><th>Trakt</th><th>Ledger</th>
-  </tr></thead>
-  <tbody>
   {{range .Rows}}
-  <tr class="clickable" data-on:click="$detail = true; $detailKey = '{{.Key}}'; @get('/partials/detail?key=' + encodeURIComponent($detailKey))">
+  <tr class="clickable" data-on:click="$detail = true; if ($detailLoaded !== '{{.Key}}') { $detailLoaded = '{{.Key}}'; @get('/partials/detail?key=' + encodeURIComponent('{{.Key}}')); } else { @get('/partials/live?key=' + encodeURIComponent('{{.Key}}')); }">
     <td>{{if .PosterURL}}<img class="poster" src="{{.PosterURL}}" loading="lazy" alt="">{{else}}<span class="poster"></span>{{end}}</td>
     <td>
       <div class="item-title">{{.Title}} {{if .Season}}<span class="muted">S{{.Season}}E{{.Episode}}</span>{{end}}</div>
@@ -70,13 +48,10 @@ const fragTemplates = `
   {{else}}
   <tr><td colspan="7" class="hint">No items.</td></tr>
   {{end}}
-  </tbody>
-</table>
-<p class="hint">Tip: click any row for rich metadata.</p>
 {{end}}
 
 {{define "detail"}}
-<div class="modal-card" data-on:click__stop="">
+<div class="modal-card" data-on:click__stop="0">
   <button class="modal-close" data-on:click="$detail = false" aria-label="Close">×</button>
   <div class="meta-hero">
     <div class="meta-backdrop" {{if .Meta.Background}}style="background-image:url('{{.Meta.Background}}')"{{end}}></div>
@@ -86,7 +61,7 @@ const fragTemplates = `
       <h2>{{.Row.Title}}</h2>
       <div class="meta-badges">
         {{if .Meta.ReleaseInfo}}<span class="badge">{{.Meta.ReleaseInfo}}</span>{{end}}
-        {{if .Meta.ImdbRating}}<span class="badge gold">★ {{.Meta.ImdbRating}}</span>{{end}}
+        <span id="detail-rating" class="badge gold">{{if .Meta.ImdbRating}}★ {{.Meta.ImdbRating}}{{end}}</span>
         {{if .Meta.Runtime}}<span class="badge">{{.Meta.Runtime}}</span>{{end}}
         {{range .Meta.Genres}}<span class="badge">{{.}}</span>{{end}}
       </div>
@@ -99,6 +74,19 @@ const fragTemplates = `
   {{else}}
     <p class="meta-desc muted">Metadata unavailable (Cinemeta unreachable or not found).</p>
   {{end}}
+  {{template "detailSync" .}}
+  <div class="row" style="margin-top:1rem">
+    <button class="primary" data-on:click="$detail = false">Close</button>
+  </div>
+</div>
+{{end}}
+
+{{define "detailRating"}}
+<span id="detail-rating" class="badge gold">{{if .Meta.ImdbRating}}★ {{.Meta.ImdbRating}}{{end}}</span>
+{{end}}
+
+{{define "detailSync"}}
+<div id="detail-sync">
   <div class="card" style="margin-top:1rem">
     <h3>Sync state</h3>
     <div class="row srcrow">
@@ -110,9 +98,6 @@ const fragTemplates = `
       <span class="muted">Watched: {{if .Row.Watched}}yes{{else}}no{{end}}{{if and .Row.Watched (not .Row.WatchedAt.IsZero)}} · {{.Row.WatchedAt | shortTime}}{{end}}</span>
     </div>
     {{if .Row.LastError}}<div class="line err">✗ {{.Row.LastError}}</div>{{end}}
-  </div>
-  <div class="row" style="margin-top:1rem">
-    <button class="primary" data-on:click="$detail = false">Close</button>
   </div>
 </div>
 {{end}}

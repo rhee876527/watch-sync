@@ -126,23 +126,37 @@ func fetchCinemeta(ctx context.Context, mtype, id string) (CinMeta, error) {
 	return apply(cm)
 }
 
-// cachedMeta returns metadata for an item, refreshing from the metadata chain
-// (Cinemeta → TVmaze → Wikidata) when the local cache is missing or older than
-// a day. A stale cache is the last-resort fallback if every source fails, so
-// the UI degrades gracefully offline.
+// cachedMeta returns metadata for an item. Static details (description, cast,
+// genres, runtime, …) are cached under KindStaticMeta (15 days); the IMDb
+// rating is cached separately under KindRating (24h). Each refreshes on its
+// own schedule, coordinated centrally in cache.go, and a stale cached value
+// is the last-resort fallback if every source fails, so the UI degrades
+// gracefully offline.
 func cachedMeta(ctx context.Context, st *Store, it Item) (CinMeta, error) {
 	key := itemMetaKey(it)
-	if m, t, ok, err := st.GetMeta(key); err == nil && ok && time.Since(t) < 24*time.Hour {
-		return m, nil
-	}
-	m, err := fetchMetadata(ctx, it)
-	if err != nil {
-		if cached, _, ok, _ := st.GetMeta(key); ok {
-			return cached, nil
+	b, err := st.cachedBytes(KindStaticMeta, key, func() ([]byte, error) {
+		m, e := fetchMetadata(ctx, it)
+		if e != nil {
+			return nil, e
 		}
+		return json.Marshal(m)
+	})
+	if err != nil {
 		return CinMeta{}, err
 	}
-	_ = st.SetMeta(key, m)
+	var m CinMeta
+	if err := json.Unmarshal(b, &m); err != nil {
+		return CinMeta{}, err
+	}
+	if rb, rerr := st.cachedBytes(KindRating, key, func() ([]byte, error) {
+		r, e := fetchAgregarrRating(ctx, it.ProviderID)
+		if e != nil {
+			return nil, e
+		}
+		return []byte(r), nil
+	}); rerr == nil {
+		m.ImdbRating = string(rb)
+	}
 	return m, nil
 }
 

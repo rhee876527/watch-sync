@@ -135,7 +135,7 @@ func TestCachedMetaFallsBackToStale(t *testing.T) {
 		t.Fatalf("seed cache: %v", err)
 	}
 	// Backdate fetched_at so the entry is stale.
-	_, _ = st.db.Exec(`UPDATE metadata SET fetched_at = ? WHERE meta_key = 'movie:tt0068646'`,
+	_, _ = st.db.Exec(`UPDATE cache SET fetched_at = ? WHERE kind = 'meta' AND cache_key = 'movie:tt0068646'`,
 		time.Now().Add(-25*time.Hour).UTC().Format(time.RFC3339))
 
 	m, err := cachedMeta(context.Background(), st, Item{ProviderID: "tt0068646", Type: Movie})

@@ -70,6 +70,18 @@ CREATE TABLE IF NOT EXISTS metadata (
   payload    TEXT NOT NULL,
   fetched_at TEXT NOT NULL
 ) STRICT;
+
+-- Generic content cache. Each row is one independently-versioned piece of
+-- content (e.g. static metadata vs. IMDb rating) with its own freshness/ TTL,
+-- chosen centrally in cache.go via ttlFor(). Type names are "meta" and
+-- "rating"; sync/presence state is never cached (it reads the live DB rows).
+CREATE TABLE IF NOT EXISTS cache (
+  kind       TEXT NOT NULL,
+  cache_key  TEXT NOT NULL,
+  payload    BLOB NOT NULL,
+  fetched_at TEXT NOT NULL,
+  PRIMARY KEY (kind, cache_key)
+) STRICT;
 `
 
 type Store struct {
@@ -86,6 +98,10 @@ func OpenStore(path string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("migrate: %w", err)
 	}
+	// One-time, forwards-compatible migration: seed the generic cache with
+	// whatever the old 24h metadata table held (treated as static meta).
+	_, _ = db.Exec(`INSERT OR IGNORE INTO cache(kind, cache_key, payload, fetched_at)
+		SELECT 'meta', meta_key, payload, fetched_at FROM metadata`)
 	return &Store{db: db}, nil
 }
 
@@ -326,22 +342,41 @@ func scanLibraryRows(rows *sql.Rows) ([]LibraryRow, error) {
 	return out, rows.Err()
 }
 
-// ---- metadata cache ----
+// ---- generic content cache ----
 
-func (s *Store) GetMeta(key string) (CinMeta, time.Time, bool, error) {
-	var payload, fetched string
-	err := s.db.QueryRow(`SELECT payload, fetched_at FROM metadata WHERE meta_key = ?`, key).Scan(&payload, &fetched)
+// GetCache returns the raw payload + when it was stored for (kind, key).
+func (s *Store) GetCache(kind, key string) ([]byte, time.Time, bool, error) {
+	var payload, fetched []byte
+	err := s.db.QueryRow(`SELECT payload, fetched_at FROM cache WHERE kind = ? AND cache_key = ?`, kind, key).Scan(&payload, &fetched)
 	if err == sql.ErrNoRows {
-		return CinMeta{}, time.Time{}, false, nil
+		return nil, time.Time{}, false, nil
 	}
 	if err != nil {
-		return CinMeta{}, time.Time{}, false, err
+		return nil, time.Time{}, false, err
+	}
+	t, _ := time.Parse(time.RFC3339, string(fetched))
+	return payload, t, true, nil
+}
+
+func (s *Store) SetCache(kind, key string, payload []byte) error {
+	_, err := s.db.Exec(`INSERT INTO cache(kind, cache_key, payload, fetched_at) VALUES(?,?,?,?)
+		ON CONFLICT(kind, cache_key) DO UPDATE SET
+			payload = excluded.payload, fetched_at = excluded.fetched_at`,
+		kind, key, payload, now())
+	return err
+}
+
+// GetMeta/SetMeta are thin static-meta wrappers so existing callers (and the
+// demo priming) keep working against the generic cache.
+func (s *Store) GetMeta(key string) (CinMeta, time.Time, bool, error) {
+	b, t, ok, err := s.GetCache(string(KindStaticMeta), key)
+	if err != nil || !ok {
+		return CinMeta{}, t, ok, err
 	}
 	var m CinMeta
-	if err := json.Unmarshal([]byte(payload), &m); err != nil {
-		return CinMeta{}, time.Time{}, false, err
+	if err := json.Unmarshal(b, &m); err != nil {
+		return CinMeta{}, t, false, err
 	}
-	t, _ := time.Parse(time.RFC3339, fetched)
 	return m, t, true, nil
 }
 
@@ -350,10 +385,7 @@ func (s *Store) SetMeta(key string, m CinMeta) error {
 	if err != nil {
 		return err
 	}
-	_, err = s.db.Exec(`INSERT INTO metadata(meta_key, payload, fetched_at) VALUES(?,?,?)
-		ON CONFLICT(meta_key) DO UPDATE SET payload=excluded.payload, fetched_at=excluded.fetched_at`,
-		key, string(b), now())
-	return err
+	return s.SetCache(string(KindStaticMeta), key, b)
 }
 
 // ---- synced_items ledger ----

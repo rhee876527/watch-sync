@@ -115,6 +115,7 @@ func runServe(dbPath, addr string, dev bool) {
 	mux.HandleFunc("GET /partials/settings", sv.partialSettings)
 	mux.HandleFunc("GET /partials/logs", sv.partialLogs)
 	mux.HandleFunc("GET /partials/detail", sv.partialDetail)
+	mux.HandleFunc("GET /partials/live", sv.partialLive)
 	mux.HandleFunc("POST /actions/sync", sv.runSync)
 	mux.HandleFunc("POST /actions/dry-run", sv.runDryRun)
 	mux.HandleFunc("POST /actions/push", sv.runPush)
@@ -313,7 +314,6 @@ func readInterval(st *Store) (int, error) {
 }
 
 func (s *Server) partialItems(w http.ResponseWriter, r *http.Request) {
-	fragID := "items"
 	var sig struct {
 		Status string `json:"status"`
 		Type   string `json:"type"`
@@ -328,10 +328,16 @@ func (s *Server) partialItems(w http.ResponseWriter, r *http.Request) {
 	// Enrich rows with cached Cinemeta metadata (no live fetches here — the
 	// cache is primed by the detail view and, in demo mode, at startup).
 	for i := range rows {
-		if m, _, ok, _ := s.store.GetMeta(itemMetaKey(rows[i].Item)); ok {
+		key := itemMetaKey(rows[i].Item)
+		if m, _, ok, _ := s.store.GetMeta(key); ok {
 			rows[i].Year = m.ReleaseInfo
-			rows[i].Rating = m.ImdbRating
 			rows[i].Genres = strings.Join(m.Genres, " · ")
+			rows[i].Rating = m.ImdbRating
+		}
+		// Prefer the shorter-TTL rating cache when present; the static
+		// blob's embedded rating is only a fallback.
+		if rb, _, ok, _ := s.store.GetCache(string(KindRating), key); ok {
+			rows[i].Rating = string(rb)
 		}
 	}
 	frag, err := s.render("items", itemsData{Rows: rows, Status: sig.Status, Type: sig.Type, Query: sig.Query})
@@ -339,7 +345,7 @@ func (s *Server) partialItems(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), 500)
 		return
 	}
-	s.patch(w, r, fragID, frag)
+	s.patch(w, r, "items-body", frag)
 }
 
 // partialDetail renders the item detail modal (rich Cinemeta metadata).
@@ -366,6 +372,42 @@ func (s *Server) partialDetail(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.patch(w, r, "detail", frag)
+}
+
+// partialLive increments the already-rendered detail card: only the volatile
+// regions — IMDb rating (24h cache) and sync state (never cached) — are
+// re-patched. The static card markup is left untouched.
+func (s *Server) partialLive(w http.ResponseWriter, r *http.Request) {
+	key := r.URL.Query().Get("key")
+	row, ok, err := s.store.GetLibrary(key)
+	if err != nil {
+		http.Error(w, err.Error(), 500)
+		return
+	}
+	if !ok {
+		http.Error(w, "item not found", 404)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	meta, err := cachedMeta(ctx, s.store, row.Item)
+	data := detailData{
+		Row: row, Meta: meta, Key: key,
+		HasMeta: err == nil && meta.Name != "",
+	}
+	ratingFrag, terr := s.render("detailRating", data)
+	if terr != nil {
+		http.Error(w, terr.Error(), 500)
+		return
+	}
+	syncFrag, terr := s.render("detailSync", data)
+	if terr != nil {
+		http.Error(w, terr.Error(), 500)
+		return
+	}
+	sse := datastar.NewSSE(w, r)
+	_ = sse.PatchElements(ratingFrag, datastar.WithModeOuter(), datastar.WithSelector("#detail-rating"))
+	_ = sse.PatchElements(syncFrag, datastar.WithModeOuter(), datastar.WithSelector("#detail-sync"))
 }
 
 // ---- actions ----

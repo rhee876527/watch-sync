@@ -11,7 +11,7 @@
 <script type="module" src="/datastar.js"></script>
 </head>
 <body
-  data-signals='{"tab":"dashboard","status":"","type":"","query":"","busy":false,"showMirror":false,"confirmed":"","detail":false,"detailKey":"","toast":"","_token":""}'
+  data-signals='{"tab":"dashboard","status":"","type":"","query":"","busy":false,"showMirror":false,"confirmed":"","detail":false,"detailLoaded":"","toast":"","_token":""}'
   data-init="@get('/partials/dashboard'); @get('/partials/items'); @get('/partials/actions'); @get('/partials/settings'); @get('/partials/logs')"
 >
 <header>
@@ -38,7 +38,30 @@
     <div class="card"><p class="hint">Loading…</p></div>
   </section>
   <section id="items" data-show="$tab === 'items'">
-    <div class="card"><p class="hint">Loading…</p></div>
+    <div class="filters">
+      <select data-bind="status" data-on:change="@get('/partials/items')">
+        <option value="">status: all</option>
+        <option value="pending">status: pending</option>
+        <option value="synced">status: synced</option>
+        <option value="failed">status: failed</option>
+        <option value="skipped">status: skipped</option>
+      </select>
+      <select data-bind="type" data-on:change="@get('/partials/items')">
+        <option value="">type: all</option>
+        <option value="movie">type: movie</option>
+        <option value="series">type: series</option>
+        <option value="episode">type: episode</option>
+      </select>
+      <input type="text" data-bind="query" placeholder="search title…"
+        data-on:input__debounce.300ms="@get('/partials/items')" data-on:change="@get('/partials/items')">
+    </div>
+    <table>
+      <thead><tr>
+        <th></th><th>Title</th><th>Type</th><th>Jellyfin</th><th>Stremio</th><th>Trakt</th><th>Ledger</th>
+      </tr></thead>
+      <tbody id="items-body"></tbody>
+    </table>
+    <p class="hint">Tip: click any row for rich metadata.</p>
   </section>
   <section id="actions" data-show="$tab === 'actions'">
     <div class="card"><p class="hint">Loading…</p></div>
