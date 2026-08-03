@@ -47,6 +47,17 @@ func (d *demoService) Pull(ctx context.Context) ([]Item, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Auto-migrate: fold any seed items added since the persisted demo state
+	// was last written (e.g. new demo titles), so -dev always exercises the
+	// full seed without a manual reset.
+	if existed {
+		if merged := mergeSeed(items, d.seed); merged != nil {
+			items = merged
+			if err := d.save(items); err != nil {
+				return nil, err
+			}
+		}
+	}
 	if d.name == "jellyfin" && existed {
 		// Simulate the user finishing something between syncs, so the
 		// forward-only auto-push has real work to do on later runs. The
@@ -140,6 +151,24 @@ func sameDemoItem(a, b Item) bool {
 	return *a.Season == *b.Season && *a.Episode == *b.Episode
 }
 
+// mergeSeed appends any seed items missing from the persisted demo state,
+// returning the merged slice (or nil if nothing changed). It powers the -dev
+// auto-migrate so newly added demo titles appear without a manual reset.
+func mergeSeed(items, seed []Item) []Item {
+	out := append([]Item(nil), items...)
+	changed := false
+	for _, s := range seed {
+		if findDemoItem(out, s) < 0 {
+			out = append(out, s)
+			changed = true
+		}
+	}
+	if !changed {
+		return nil
+	}
+	return out
+}
+
 // demoTrakt supplies a bit of history so the Trakt import button works in
 // demo mode. Like the real Trakt client it is read-only.
 type demoTrakt struct{}
@@ -210,6 +239,7 @@ func seedJellyfin() []Item {
 		{ProviderID: "tt0903747", Type: Episode, Title: "Breaking Bad", Season: sp(1), Episode: sp(1), Watched: true, WatchedAt: w2, LastPlayedAt: w2, PosterURL: poster("tt0903747")},
 		{ProviderID: "tt0903747", Type: Episode, Title: "Breaking Bad", Season: sp(1), Episode: sp(2), PosterURL: poster("tt0903747")},
 		{ProviderID: "tt0944947", Type: Episode, Title: "Game of Thrones", Season: sp(1), Episode: sp(1), PosterURL: poster("tt0944947")},
+		{ProviderID: "tt0096697", Type: Episode, Title: "The Simpsons", Season: sp(38), Episode: sp(1), PosterURL: poster("tt0096697")},
 	}
 }
 
@@ -221,6 +251,7 @@ func seedStremio() []Item {
 		{ProviderID: "tt0068646", Type: Movie, Title: "The Godfather", PositionMS: pp(10 * 60 * 1000), PosterURL: poster("tt0068646")},
 		{ProviderID: "tt0903747", Type: Episode, Title: "Breaking Bad", Season: sp(1), Episode: sp(1), PosterURL: poster("tt0903747")},
 		{ProviderID: "tt0059578", Type: Movie, Title: "For a Few Dollars More", Watched: true, WatchedAt: w2, LastPlayedAt: w2, PosterURL: poster("tt0059578")},
+		{ProviderID: "tt0096697", Type: Episode, Title: "The Simpsons", Season: sp(38), Episode: sp(2), PosterURL: poster("tt0096697")},
 	}
 }
 

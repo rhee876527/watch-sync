@@ -415,8 +415,8 @@ WHERE {
 }
 GROUP BY ?item ?itemLabel ?desc ?releasedate ?runtime ?runtimeUnit ?poster
 LIMIT 1`
- 	u := fmt.Sprintf("%s/sparql?query=%s&format=json", wikidataQueryAPI, url.QueryEscape(q))
- 	rows, err := sparqlQuery(ctx, u)
+	u := fmt.Sprintf("%s/sparql?query=%s&format=json", wikidataQueryAPI, url.QueryEscape(q))
+	rows, err := sparqlQuery(ctx, u)
 	if err != nil {
 		return CinMeta{}, err
 	}
