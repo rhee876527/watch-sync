@@ -11,7 +11,7 @@
 <script type="module" src="/datastar.js"></script>
 </head>
 <body
-  data-signals='{"tab":"dashboard","status":"","type":"","query":"","busy":false,"showMirror":false,"confirmed":"","detail":false,"detailKey":"","_token":""}'
+  data-signals='{"tab":"dashboard","status":"","type":"","query":"","busy":false,"showMirror":false,"confirmed":"","detail":false,"detailKey":"","toast":"","_token":""}'
   data-init="@get('/partials/dashboard'); @get('/partials/items'); @get('/partials/actions'); @get('/partials/settings'); @get('/partials/logs')"
 >
 <header>
@@ -53,6 +53,11 @@
 
 <div id="detail" class="modal-overlay" data-show="$detail" data-on:click="$detail = false">
   <div class="modal-card"><div class="hint">Loading…</div></div>
+</div>
+
+<div id="toast" class="toast" data-show="$toast">
+  <span class="toast-msg" data-text="$toast"></span>
+  <button class="toast-close" data-on:click="$toast = ''" aria-label="Dismiss">×</button>
 </div>
 
 <footer>

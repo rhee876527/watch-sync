@@ -402,7 +402,35 @@ func (s *Server) streamRun(w http.ResponseWriter, r *http.Request, dry bool) {
 	_ = s.persistRun(res)
 	_ = sse.PatchElements(renderLogs(s, res), datastar.WithModeInner(), datastar.WithSelector("#actions"))
 	_ = sse.PatchElements(s.dashboardFrag(), datastar.WithModeInner(), datastar.WithSelector("#dashboard"))
-	_ = sse.PatchSignals(mustJSON(map[string]any{"busy": false}))
+	_ = sse.PatchSignals(mustJSON(map[string]any{"busy": false, "toast": toastMsg(dry, res)}))
+}
+
+func toastMsg(dry bool, res *RunResult) string {
+	verb := "Sync"
+	if dry {
+		verb = "Dry run"
+	}
+	extra := ""
+	if list := uniqueStrings(res.PushedList); len(list) > 0 {
+		extra = fmt.Sprintf(" (%s)", strings.Join(list, ", "))
+	}
+	if dry {
+		return fmt.Sprintf("%s complete — pulled %d · would push %d%s", verb, res.Pulled, len(res.PushedList), extra)
+	}
+	return fmt.Sprintf("%s complete — pulled %d · pushed %d · skipped %d · failed %d%s",
+		verb, res.Pulled, res.Pushed, res.Skipped, res.Failed, extra)
+}
+
+func uniqueStrings(in []string) []string {
+	seen := make(map[string]bool)
+	out := make([]string, 0, len(in))
+	for _, s := range in {
+		if !seen[s] {
+			seen[s] = true
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
 func (s *Server) runPush(w http.ResponseWriter, r *http.Request) {
@@ -439,6 +467,7 @@ func (s *Server) runPush(w http.ResponseWriter, r *http.Request) {
 	_ = s.persistRun(res)
 	_ = sse.PatchElements(renderLogs(s, res), datastar.WithModeInner(), datastar.WithSelector("#actions"))
 	_ = sse.PatchElements(s.dashboardFrag(), datastar.WithModeInner(), datastar.WithSelector("#dashboard"))
+	_ = sse.PatchSignals(mustJSON(map[string]any{"toast": toastMsg(false, res)}))
 }
 
 func (s *Server) runTraktImport(w http.ResponseWriter, r *http.Request) {
