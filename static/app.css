@@ -130,6 +130,7 @@ input[type=text], input[type=password], input[type=url], input[type=number], sel
 .line.er { color: var(--err); }
 
 .poster { width: 42px; height: 60px; object-fit: cover; border-radius: 4px; background: var(--border); }
+.img-dead { visibility: hidden; }
 
 .hint { color: var(--muted); font-size: .85rem; }
 .muted { color: var(--muted); }
@@ -196,8 +197,10 @@ tr.clickable:hover td { background: var(--card); }
 .meta-hero { position: relative; min-height: 190px; display: flex; align-items: flex-end; }
 .meta-backdrop {
   position: absolute; inset: 0;
-  background-size: cover; background-position: center 20%;
+  width: 100%; height: 100%;
+  object-fit: cover; object-position: center 20%;
   filter: blur(0) brightness(.55);
+  background: var(--border);
 }
 .meta-hero::after {
   content: ""; position: absolute; inset: 0;

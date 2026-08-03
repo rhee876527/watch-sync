@@ -92,5 +92,67 @@ if ('serviceWorker' in navigator) {
   navigator.serviceWorker.register('/sw.js').catch(function(){});
 }
 </script>
+
+<script>
+// Smart image loading: a transient failure is retried (cache-busted, with
+// backoff), then we step down to a deterministic fallback URL, then give up
+// gracefully (hiding the element instead of showing a broken image).
+// Uses a delegated capture listener because `error` does not bubble and
+// Datastar patches replace nodes wholesale.
+(function () {
+  var RETRIES = 2;
+  var BASE_MS = 250;
+  var DEAD = 'img-dead';
+
+  function bust(src, attempt) {
+    return src + (src.indexOf('?') === -1 ? '?' : '&') + '_r=' + attempt;
+  }
+
+  function isDead(el) { return el.dataset.dead === '1'; }
+
+  function schedule(el, fn, ms) {
+    var t = el.dataset.timer;
+    if (t) { clearTimeout(Number(t)); }
+    el.dataset.timer = setTimeout(function () {
+      delete el.dataset.timer;
+      if (document.contains(el)) { fn(); }
+    }, ms);
+  }
+
+  function handleImgError(el) {
+    if (isDead(el)) return;
+    if (!el.src || el.src.indexOf('data:') === 0) return;
+    if (!el.dataset.base) { el.dataset.base = el.src; }
+    var att = (parseInt(el.dataset.att, 10) || 0) + 1;
+    el.dataset.att = String(att);
+    if (att <= RETRIES) {
+      // transient flake: retry the same URL, cache-busted so the browser/CDN
+      // cannot replay a stale failure
+      schedule(el, (function (src, n) {
+        return function () { el.src = bust(src, n); };
+      })(el.dataset.base, att), BASE_MS * att);
+      return;
+    }
+    if (el.dataset.fb && el.dataset.tier !== 'fb') {
+      // permanent failure: step down to the deterministic fallback tier
+      el.dataset.tier = 'fb';
+      el.dataset.att = '0';
+      el.dataset.base = el.dataset.fb;
+      schedule(el, (function (src) {
+        return function () { el.src = src; };
+      })(el.dataset.fb), 0);
+      return;
+    }
+    // last tier exhausted: hide, keep the placeholder background
+    el.dataset.dead = '1';
+    el.classList.add(DEAD);
+  }
+
+  document.addEventListener('error', function (ev) {
+    var t = ev.target;
+    if (t && t.tagName === 'IMG') { handleImgError(t); }
+  }, true);
+})();
+</script>
 </body>
 </html>

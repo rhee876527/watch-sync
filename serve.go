@@ -55,6 +55,7 @@ func parseTemplates() *template.Template {
 		"shortTime":         shortTime,
 		"metahubPoster":     metahubPoster,
 		"metahubBackground": metahubBackground,
+		"optFallback":       optFallback,
 	})
 	return template.Must(t.Parse(fragTemplates))
 }
@@ -787,6 +788,16 @@ func srcCell(present bool) string {
 		return "✓"
 	}
 	return "—"
+}
+
+// optFallback returns the candidate fallback URL only when both the current
+// src and the candidate are non-empty and they differ, so the client-side
+// retry/step-down only carries a secondary tier when there is a distinct URL.
+func optFallback(src, candidate string) string {
+	if src != "" && candidate != "" && candidate != src {
+		return candidate
+	}
+	return ""
 }
 
 func sigJSON(vals map[string]any) template.HTML {

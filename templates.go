@@ -30,7 +30,7 @@ const fragTemplates = `
 {{define "items"}}
   {{range .Rows}}
   <tr class="clickable" data-on:click="$detail = true; if ($detailLoaded !== '{{.Key}}') { $detailLoaded = '{{.Key}}'; @get('/partials/detail?key=' + encodeURIComponent('{{.Key}}')); } else { @get('/partials/live?key=' + encodeURIComponent('{{.Key}}')); }">
-    <td>{{if .PosterURL}}<img class="poster" src="{{.PosterURL}}" loading="lazy" alt="">{{else}}<span class="poster"></span>{{end}}</td>
+    <td>{{if .PosterURL}}<img class="poster" src="{{.PosterURL}}" {{if $fb := optFallback .PosterURL (metahubPoster .ProviderID)}}data-fb="{{$fb}}"{{end}} loading="lazy" alt="">{{else}}<span class="poster"></span>{{end}}</td>
     <td>
       <div class="item-title">{{.Title}} {{if .Season}}<span class="muted">S{{.Season}}E{{.Episode}}</span>{{end}}</div>
       <div class="item-meta">
@@ -54,8 +54,10 @@ const fragTemplates = `
 <div class="modal-card" data-on:click__stop="0">
   <button class="modal-close" data-on:click="$detail = false" aria-label="Close">×</button>
   <div class="meta-hero">
-    <div class="meta-backdrop" {{if .Meta.Background}}style="background-image:url('{{.Meta.Background}}')"{{else}}style="background-image:url('{{metahubBackground .Row.ProviderID}}')"{{end}}></div>
-    <img class="meta-poster" src="{{if .Meta.Poster}}{{.Meta.Poster}}{{else}}{{if .Row.PosterURL}}{{.Row.PosterURL}}{{else}}{{metahubPoster .Row.ProviderID}}{{end}}{{end}}" alt="{{.Row.Title}}">
+    {{$bsrc := .Meta.Background}}{{if not $bsrc}}{{$bsrc = metahubBackground .Row.ProviderID}}{{end}}
+    <img class="meta-backdrop" src="{{$bsrc}}" {{if $fb := optFallback $bsrc (metahubBackground .Row.ProviderID)}}data-fb="{{$fb}}"{{end}} alt="" loading="lazy">
+    {{$psrc := .Meta.Poster}}{{if not $psrc}}{{if .Row.PosterURL}}{{$psrc = .Row.PosterURL}}{{else}}{{$psrc = metahubPoster .Row.ProviderID}}{{end}}{{end}}
+    <img class="meta-poster" src="{{$psrc}}" {{if $fb := optFallback $psrc (metahubPoster .Row.ProviderID)}}data-fb="{{$fb}}"{{end}} alt="{{.Row.Title}}">
     <div class="meta-head">
       <div class="meta-kicker">{{if .HasMeta}}{{.Meta.Type}}{{else}}{{.Row.Type}}{{end}}{{if .Row.Season}} · S{{.Row.Season}}E{{.Row.Episode}}{{end}}</div>
       <h2>{{.Row.Title}}</h2>
