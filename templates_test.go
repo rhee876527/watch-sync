@@ -95,3 +95,26 @@ func TestDetailImageNoFallbackWhenMetahub(t *testing.T) {
 		t.Fatalf("poster should be metahub fallback, got:\n%s", frag)
 	}
 }
+
+func TestDetailCreatorLine(t *testing.T) {
+	frag := renderFrag(t, "detail", detailData{
+		Row:     libraryRowFor(Item{ProviderID: "tt0903747", Type: Episode, Title: "Breaking Bad"}),
+		Meta:    CinMeta{Creator: []string{"Vince Gilligan", "Peter Gould"}},
+		HasMeta: true,
+	})
+	if !strings.Contains(frag, "<strong>Created by:</strong> Vince Gilligan, Peter Gould") {
+		t.Fatalf("expected created-by line, got:\n%s", frag)
+	}
+	// No creator supplied → no created-by line at all.
+	frag = renderFrag(t, "detail", detailData{
+		Row:     libraryRowFor(Item{ProviderID: "tt0111161", Type: Movie, Title: "The Shawshank Redemption"}),
+		Meta:    CinMeta{Director: []string{"Frank Darabont"}},
+		HasMeta: true,
+	})
+	if strings.Contains(frag, "Created by") {
+		t.Fatalf("did not expect created-by for a movie, got:\n%s", frag)
+	}
+	if !strings.Contains(frag, "<strong>Director:</strong> Frank Darabont") {
+		t.Fatalf("expected director line, got:\n%s", frag)
+	}
+}

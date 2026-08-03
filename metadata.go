@@ -56,6 +56,7 @@ type CinMeta struct {
 	Genres      []string `json:"genres"`
 	Cast        []string `json:"cast"`
 	Director    []string `json:"director"`
+	Creator     []string `json:"creator"` // series creators (P170/P50); movies have Director
 }
 
 func itemMetaType(it Item) string {
@@ -183,6 +184,20 @@ func fetchMetadata(ctx context.Context, it Item) (CinMeta, error) {
 			m.ImdbRating = r
 		}
 	}
+	// Series have no director; fill the creator field from Wikidata (best
+	// effort — the detail view just omits it if unavailable). Movies keep
+	// Director from Cinemeta instead.
+	if mtype == "series" {
+		if len(m.Creator) == 0 {
+			if c, cerr := fetchWikidataCreator(ctx, it.ProviderID); cerr == nil {
+				m.Creator = c
+			}
+		}
+		// Cinemeta carries only a handful of cast for series (often 3), while
+		// TVmaze lists the full regular cast. When the primary source yielded
+		// a thin cast, merge in TVmaze's so the detail view stays rich.
+		mergeTVmazeCast(ctx, it.ProviderID, &m)
+	}
 	return m, nil
 }
 
@@ -225,50 +240,9 @@ func (m CinMeta) empty() bool { return m.ID == "" && m.Name == "" }
 // only covers TV, so movies skip this step. A 429 is retried once with a
 // short pause, per the TVmaze API docs.
 func fetchTVmaze(ctx context.Context, imdbID string) (CinMeta, error) {
-	u := fmt.Sprintf("%s/lookup/shows?imdb=%s", tvmazeAPI, url.QueryEscape(imdbID))
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	show, err := tvmazeLookup(ctx, imdbID)
 	if err != nil {
 		return CinMeta{}, err
-	}
-	req.Header.Set("User-Agent", userAgent)
-	client := newClient(15 * time.Second)
-	var resp *http.Response
-	for attempt := 0; attempt < 2; attempt++ {
-		resp, err = client.Do(req)
-		if err == nil && resp.StatusCode == http.StatusTooManyRequests {
-			resp.Body.Close()
-			time.Sleep(2 * time.Second)
-			continue
-		}
-		break
-	}
-	if err != nil {
-		return CinMeta{}, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return CinMeta{}, fmt.Errorf("tvmaze lookup: HTTP %d", resp.StatusCode)
-	}
-	var show struct {
-		ID        int      `json:"id"`
-		Name      string   `json:"name"`
-		Summary   string   `json:"summary"`
-		Genres    []string `json:"genres"`
-		Premiered string   `json:"premiered"`
-		Ended     string   `json:"ended"`
-		Rating    struct {
-			Average float64 `json:"average"`
-		} `json:"rating"`
-		Image struct {
-			Medium   string `json:"medium"`
-			Original string `json:"original"`
-		} `json:"image"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&show); err != nil {
-		return CinMeta{}, err
-	}
-	if show.ID == 0 && show.Name == "" {
-		return CinMeta{}, errors.New("tvmaze: empty show")
 	}
 	m := CinMeta{
 		ID:          imdbID,
@@ -295,6 +269,60 @@ func fetchTVmaze(ctx context.Context, imdbID string) (CinMeta, error) {
 		m.Cast = cast
 	}
 	return m, nil
+}
+
+// tvmazeLookup resolves a series by IMDb id via TVmaze's lookup endpoint. It
+// returns the parsed show (whose ID is needed to fetch the cast). Shared by
+// fetchTVmaze and the Cinemeta cast-merge path.
+type tvmazeShow struct {
+	ID        int      `json:"id"`
+	Name      string   `json:"name"`
+	Summary   string   `json:"summary"`
+	Genres    []string `json:"genres"`
+	Premiered string   `json:"premiered"`
+	Ended     string   `json:"ended"`
+	Rating    struct {
+		Average float64 `json:"average"`
+	} `json:"rating"`
+	Image struct {
+		Medium   string `json:"medium"`
+		Original string `json:"original"`
+	} `json:"image"`
+}
+
+func tvmazeLookup(ctx context.Context, imdbID string) (tvmazeShow, error) {
+	u := fmt.Sprintf("%s/lookup/shows?imdb=%s", tvmazeAPI, url.QueryEscape(imdbID))
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return tvmazeShow{}, err
+	}
+	req.Header.Set("User-Agent", userAgent)
+	client := newClient(15 * time.Second)
+	var resp *http.Response
+	for attempt := 0; attempt < 2; attempt++ {
+		resp, err = client.Do(req)
+		if err == nil && resp.StatusCode == http.StatusTooManyRequests {
+			resp.Body.Close()
+			time.Sleep(2 * time.Second)
+			continue
+		}
+		break
+	}
+	if err != nil {
+		return tvmazeShow{}, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return tvmazeShow{}, fmt.Errorf("tvmaze lookup: HTTP %d", resp.StatusCode)
+	}
+	var show tvmazeShow
+	if err := json.NewDecoder(resp.Body).Decode(&show); err != nil {
+		return tvmazeShow{}, err
+	}
+	if show.ID == 0 && show.Name == "" {
+		return tvmazeShow{}, errors.New("tvmaze: empty show")
+	}
+	return show, nil
 }
 
 func fetchTVmazeCast(ctx context.Context, showID int) ([]string, error) {
@@ -329,6 +357,41 @@ func fetchTVmazeCast(ctx context.Context, showID int) ([]string, error) {
 	return names, nil
 }
 
+// mergeTVmazeCast enriches a series' cast with TVmaze's fuller regular cast
+// when the primary source returned only a thin list (Cinemeta typically
+// yields ~3 names for a series). Best effort: any failure leaves m.Cast as-is,
+// so the detail view never regresses below what the primary source gave.
+func mergeTVmazeCast(ctx context.Context, imdbID string, m *CinMeta) {
+	if len(m.Cast) >= 8 {
+		return
+	}
+	show, err := tvmazeLookup(ctx, imdbID)
+	if err != nil {
+		return
+	}
+	cast, err := fetchTVmazeCast(ctx, show.ID)
+	if err != nil || len(cast) == 0 {
+		return
+	}
+	// Keep the primary source's order first, then append TVmaze names that
+	// aren't already present.
+	seen := make(map[string]bool, len(m.Cast)+len(cast))
+	merged := make([]string, 0, len(m.Cast)+len(cast))
+	for _, n := range m.Cast {
+		if n != "" && !seen[n] {
+			seen[n] = true
+			merged = append(merged, n)
+		}
+	}
+	for _, n := range cast {
+		if n != "" && !seen[n] {
+			seen[n] = true
+			merged = append(merged, n)
+		}
+	}
+	m.Cast = merged
+}
+
 // fetchWikidata looks an item up by IMDb ID (property P345) via Wikidata's
 // public SPARQL endpoint. Keyless and very stable, but Wikidata carries no
 // IMDb rating, so ImdbRating stays empty here.
@@ -352,37 +415,15 @@ WHERE {
 }
 GROUP BY ?item ?itemLabel ?desc ?releasedate ?runtime ?runtimeUnit ?poster
 LIMIT 1`
-	u := fmt.Sprintf("%s/sparql?query=%s&format=json", wikidataQueryAPI, url.QueryEscape(q))
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+ 	u := fmt.Sprintf("%s/sparql?query=%s&format=json", wikidataQueryAPI, url.QueryEscape(q))
+ 	rows, err := sparqlQuery(ctx, u)
 	if err != nil {
 		return CinMeta{}, err
 	}
-	req.Header.Set("Accept", "application/sparql-results+json")
-	req.Header.Set("User-Agent", userAgent)
-	client := &http.Client{Timeout: 20 * time.Second}
-	resp, err := client.Do(req)
-	if err != nil {
-		return CinMeta{}, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return CinMeta{}, fmt.Errorf("wikidata: HTTP %d", resp.StatusCode)
-	}
-	var out struct {
-		Results struct {
-			Bindings []map[string]struct {
-				Type  string `json:"type"`
-				Value string `json:"value"`
-			} `json:"bindings"`
-		} `json:"results"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		return CinMeta{}, err
-	}
-	if len(out.Results.Bindings) == 0 {
+	if len(rows) == 0 {
 		return CinMeta{}, errors.New("wikidata: no item for " + imdbID)
 	}
-	row := out.Results.Bindings[0]
+	row := rows[0]
 	val := func(k string) string {
 		if v, ok := row[k]; ok {
 			return v.Value
@@ -410,6 +451,67 @@ LIMIT 1`
 	// a reliable movie poster. Renderers fall back to the deterministic
 	// metahub URL derived from the IMDb id instead.
 	return m, nil
+}
+
+// sparqlQuery runs a GET against the Wikidata SPARQL endpoint and decodes the
+// result bindings. Used by the metadata and series-creator lookups.
+func sparqlQuery(ctx context.Context, u string) ([]map[string]struct {
+	Type  string `json:"type"`
+	Value string `json:"value"`
+}, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Accept", "application/sparql-results+json")
+	req.Header.Set("User-Agent", userAgent)
+	client := &http.Client{Timeout: 20 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("wikidata: HTTP %d", resp.StatusCode)
+	}
+	var out struct {
+		Results struct {
+			Bindings []map[string]struct {
+				Type  string `json:"type"`
+				Value string `json:"value"`
+			} `json:"bindings"`
+		} `json:"results"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return nil, err
+	}
+	return out.Results.Bindings, nil
+}
+
+// fetchWikidataCreator looks up the creators of a series by IMDb ID via
+// Wikidata. Series have no single director, so we use the creator properties
+// P170 (creator) and P50 (author) — not P57 (director), which lists per-episode
+// directors for a series. TVmaze's created_by is empty for most shows, so
+// Wikidata is the reliable source. Movies are never called here: they carry
+// Director (Cinemeta) instead.
+func fetchWikidataCreator(ctx context.Context, imdbID string) ([]string, error) {
+	q := `SELECT ?item (GROUP_CONCAT(DISTINCT ?creatorLabel; SEPARATOR="|") AS ?creators)
+WHERE {
+  ?item wdt:P345 "` + imdbID + `" .
+  { ?item wdt:P170 ?creator . } UNION { ?item wdt:P50 ?creator . }
+  ?creator rdfs:label ?creatorLabel . FILTER(LANG(?creatorLabel) = "en")
+}
+GROUP BY ?item
+LIMIT 1`
+	u := fmt.Sprintf("%s/sparql?query=%s&format=json", wikidataQueryAPI, url.QueryEscape(q))
+	rows, err := sparqlQuery(ctx, u)
+	if err != nil {
+		return nil, err
+	}
+	if len(rows) == 0 {
+		return nil, errors.New("wikidata: no creator for " + imdbID)
+	}
+	return splitPipe(rows[0]["creators"].Value), nil
 }
 
 var tagRe = regexp.MustCompile(`<[^>]*>`)

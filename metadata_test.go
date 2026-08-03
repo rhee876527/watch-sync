@@ -336,6 +336,25 @@ func TestFormatRuntime(t *testing.T) {
 	}
 }
 
+func TestFetchWikidataCreator(t *testing.T) {
+	testWikidataServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/sparql" {
+			t.Errorf("unexpected path %q", r.URL.Path)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"head":{"vars":["creators"]},
+			"results":{"bindings":[{
+			"creators":{"type":"literal","value":"Vince Gilligan|Peter Gould"}}]}}`))
+	})
+	creators, err := fetchWikidataCreator(context.Background(), "tt0903747")
+	if err != nil {
+		t.Fatalf("fetch: %v", err)
+	}
+	if len(creators) != 2 || creators[0] != "Vince Gilligan" || creators[1] != "Peter Gould" {
+		t.Fatalf("creators: %v", creators)
+	}
+}
+
 func TestFetchCinemetaArrayForm(t *testing.T) {
 	testCinemetaServer(t, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -362,5 +381,117 @@ func TestFetchCinemetaCastObjectForm(t *testing.T) {
 	}
 	if len(m.Cast) != 2 || m.Cast[0] != "Tim Robbins" {
 		t.Fatalf("object cast not flattened: %v", m.Cast)
+	}
+}
+
+func TestMergeTVmazeCast(t *testing.T) {
+	// Cinemeta yields a thin cast (3) for a series; TVmaze supplies the full
+	// regular cast. fetchMetadata should merge the two, TVmaze order following
+	// Cinemeta's, with no duplicates. Movies skip the merge entirely.
+	testCinemetaServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"meta":{"id":"tt0944947","name":"Game of Thrones","type":"series",
+			"cast":["Emilia Clarke","Peter Dinklage","Kit Harington"]}}`))
+	})
+	testTVmazeServer(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/lookup/shows":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":82,"name":"Game of Thrones"}`))
+		case "/shows/82/cast":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`[{"person":{"name":"Peter Dinklage"}},
+				{"person":{"name":"Sophie Turner"}},{"person":{"name":"Kit Harington"}}]`))
+		default:
+			t.Errorf("unexpected path %q", r.URL.Path)
+			http.Error(w, "not found", 404)
+		}
+	})
+	testWikidataServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"head":{"vars":["creators"]},
+			"results":{"bindings":[{"creators":{"type":"literal","value":"David Benioff"}}]}}`))
+	})
+	testAgregarrServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`[{"imdbId":"tt0944947","rating":8.9,"votes":1200000}]`))
+	})
+
+	m, err := fetchMetadata(context.Background(), Item{ProviderID: "tt0944947", Type: Series})
+	if err != nil {
+		t.Fatalf("fetchMetadata: %v", err)
+	}
+	want := []string{"Emilia Clarke", "Peter Dinklage", "Kit Harington", "Sophie Turner"}
+	if len(m.Cast) != len(want) {
+		t.Fatalf("merged cast = %v, want %v", m.Cast, want)
+	}
+	for i := range want {
+		if m.Cast[i] != want[i] {
+			t.Fatalf("merged cast[%d] = %q, want %q (full: %v)", i, m.Cast[i], want[i], m.Cast)
+		}
+	}
+	if len(m.Creator) != 1 || m.Creator[0] != "David Benioff" {
+		t.Fatalf("creator not filled: %v", m.Creator)
+	}
+}
+
+func TestMergeTVmazeCastSkipsRichCast(t *testing.T) {
+	// When the primary source already gives a rich cast, no TVmaze merge
+	// should occur (no lookup/cast requests are made).
+	cine := CinMeta{ID: "tt0944947", Name: "Game of Thrones", Type: "series"}
+	for i := 0; i < 8; i++ {
+		cine.Cast = append(cine.Cast, "Actor")
+	}
+	before := append([]string(nil), cine.Cast...)
+	mergeTVmazeCast(context.Background(), "tt0944947", &cine)
+	if len(cine.Cast) != len(before) {
+		t.Fatalf("merge should be skipped with rich cast, got %d", len(cine.Cast))
+	}
+}
+
+func TestMergeTVmazeCastFallsBackToCinemeta(t *testing.T) {
+	// Cinemeta supplies the only cast; TVmaze fails (lookup 404). The Cinemeta
+	// cast must be kept unchanged so the detail view still shows something.
+	cine := CinMeta{ID: "tt0944947", Name: "Game of Thrones", Type: "series",
+		Cast: []string{"Emilia Clarke", "Peter Dinklage", "Kit Harington"}}
+	before := append([]string(nil), cine.Cast...)
+
+	testTVmazeServer(t, func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "not found", 404)
+	})
+	mergeTVmazeCast(context.Background(), "tt0944947", &cine)
+	if len(cine.Cast) != len(before) {
+		t.Fatalf("fallback cast changed: %v, want %v", cine.Cast, before)
+	}
+	for i := range before {
+		if cine.Cast[i] != before[i] {
+			t.Fatalf("fallback cast[%d] = %q, want %q", i, cine.Cast[i], before[i])
+		}
+	}
+}
+
+func TestMergeTVmazeCastEmptyCastFallsBackToCinemeta(t *testing.T) {
+	// TVmaze resolves the show but its cast endpoint returns nothing; the
+	// Cinemeta cast must still be preserved.
+	cine := CinMeta{ID: "tt0944947", Name: "Game of Thrones", Type: "series",
+		Cast: []string{"Emilia Clarke", "Peter Dinklage"}}
+	before := append([]string(nil), cine.Cast...)
+
+	testTVmazeServer(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/lookup/shows":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":82,"name":"Game of Thrones"}`))
+		case "/shows/82/cast":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`[]`))
+		default:
+			t.Errorf("unexpected path %q", r.URL.Path)
+			http.Error(w, "not found", 404)
+		}
+	})
+	mergeTVmazeCast(context.Background(), "tt0944947", &cine)
+	if len(cine.Cast) != len(before) {
+		t.Fatalf("cast lost on empty TVmaze cast: %v, want %v", cine.Cast, before)
 	}
 }

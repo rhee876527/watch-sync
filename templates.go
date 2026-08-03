@@ -73,6 +73,7 @@ const fragTemplates = `
     {{if .Meta.Description}}<p class="meta-desc">{{.Meta.Description}}</p>{{end}}
     {{if .Meta.Cast}}<p class="meta-line"><strong>Cast:</strong> {{join .Meta.Cast ", "}}</p>{{end}}
     {{if .Meta.Director}}<p class="meta-line"><strong>Director:</strong> {{join .Meta.Director ", "}}</p>{{end}}
+    {{if .Meta.Creator}}<p class="meta-line"><strong>Created by:</strong> {{join .Meta.Creator ", "}}</p>{{end}}
   {{else}}
     <p class="meta-desc muted">Metadata unavailable (Cinemeta unreachable or not found).</p>
   {{end}}
