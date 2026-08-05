@@ -67,6 +67,10 @@ const fragTemplates = `
         {{if .Meta.Runtime}}<span class="badge">{{.Meta.Runtime}}</span>{{end}}
         {{range .Meta.Genres}}<span class="badge">{{.}}</span>{{end}}
       </div>
+      <div class="meta-links">
+        <a class="btn-link" href="https://www.imdb.com/title/{{.Row.ProviderID}}/" target="_blank" rel="noopener">IMDb</a>
+        {{if .Meta.TrailerURL}}<a class="btn-link" href="{{.Meta.TrailerURL}}" target="_blank" rel="noopener">▶ Trailer</a>{{end}}
+      </div>
     </div>
   </div>
   {{if .HasMeta}}
@@ -157,6 +161,12 @@ const fragTemplates = `
     <h2>Trakt (optional, read-only)</h2>
     <label class="field"><span>client_id</span><input type="text" data-bind="trakt.client_id"></label>
     <label class="field"><span>access_token</span><input type="password" data-bind="trakt.access_token"></label>
+  </div>
+
+  <div class="card">
+    <h2>TMDB (optional metadata fallback)</h2>
+    <label class="field"><span>API key</span><input type="password" data-bind="tmdb.api_key"></label>
+    <p class="hint">Fills creator/trailer/details when Cinemeta and TVmaze have none. Blank = disabled.</p>
   </div>
 
   <div class="card">

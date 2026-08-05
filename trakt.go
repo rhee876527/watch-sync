@@ -29,15 +29,20 @@ func (t *Trakt) do(ctx context.Context, path string, out any) error {
 	if t.client == nil {
 		t.client = &http.Client{Timeout: 30 * time.Second}
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, traktAPI+path, nil)
-	if err != nil {
-		return err
-	}
-	req.Header.Set("trakt-api-version", "2")
-	req.Header.Set("trakt-api-key", t.ClientID)
-	req.Header.Set("Authorization", "Bearer "+t.AccessToken)
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := t.client.Do(req)
+	// Trakt's documented GET limit is 1000 calls per 5 minutes; on 429 it
+	// returns the authoritative Retry-After header, which doWithRetry honors
+	// (capped so a request path never blocks on a long window).
+	resp, err := doWithRetry(ctx, t.client, RetryConfig{Min: time.Second, Max: 30 * time.Second}, func() (*http.Request, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, traktAPI+path, nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("trakt-api-version", "2")
+		req.Header.Set("trakt-api-key", t.ClientID)
+		req.Header.Set("Authorization", "Bearer "+t.AccessToken)
+		req.Header.Set("Content-Type", "application/json")
+		return req, nil
+	})
 	if err != nil {
 		return err
 	}

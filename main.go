@@ -65,6 +65,7 @@ func newEngine(dbPath string, dev bool) (*Engine, *Store, error) {
 	if err != nil {
 		return nil, nil, err
 	}
+	configureTMDB(st)
 	if dev {
 		// -dev is a scratch mode: drop the static-meta cache so every run
 		// refetches metadata fresh (the serve path clears it in runServe).

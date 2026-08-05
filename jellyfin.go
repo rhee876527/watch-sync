@@ -53,12 +53,16 @@ func (j *Jellyfin) do(ctx context.Context, method, path string, out any) (*http.
 	if j.client == nil {
 		j.client = &http.Client{Timeout: 30 * time.Second}
 	}
-	req, err := http.NewRequestWithContext(ctx, method, j.URL+path, nil)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("X-Emby-Token", j.APIKey)
-	resp, err := j.client.Do(req)
+	// Self-hosted, so there are no third-party rate limits, but retry transient
+	// 5xx too (a server mid-restart) on top of 429s.
+	resp, err := doWithRetry(ctx, j.client, RetryConfig{Min: time.Second, Retry5xx: true}, func() (*http.Request, error) {
+		req, err := http.NewRequestWithContext(ctx, method, j.URL+path, nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("X-Emby-Token", j.APIKey)
+		return req, nil
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -77,14 +81,20 @@ func (j *Jellyfin) resolveUser(ctx context.Context) error {
 	if j.UserID != "" {
 		return nil
 	}
-	var me struct {
+	// /Users/Me requires a user-scoped token and returns 400 for dashboard
+	// API keys (jellyfin/jellyfin#14559). Resolve the acting user from the
+	// /Users list instead: a single-user server auto-resolves, otherwise the
+	// operator must set user_id so we never silently scrobble the wrong account.
+	var users []struct {
 		ID string `json:"Id"`
 	}
-	_, err := j.do(ctx, http.MethodGet, "/Users/Me", &me)
-	if err != nil {
+	if _, err := j.do(ctx, http.MethodGet, "/Users", &users); err != nil {
 		return err
 	}
-	j.UserID = me.ID
+	if len(users) != 1 {
+		return fmt.Errorf("jellyfin: %d users found; set jellyfin.user_id", len(users))
+	}
+	j.UserID = users[0].ID
 	return nil
 }
 
@@ -307,13 +317,15 @@ func (j *Jellyfin) postJSON(ctx context.Context, path string, body []byte) error
 	if j.client == nil {
 		j.client = &http.Client{Timeout: 30 * time.Second}
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, j.URL+path, strings.NewReader(string(body)))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("X-Emby-Token", j.APIKey)
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := j.client.Do(req)
+	resp, err := doWithRetry(ctx, j.client, RetryConfig{Min: time.Second, Retry5xx: true}, func() (*http.Request, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, j.URL+path, strings.NewReader(string(body)))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("X-Emby-Token", j.APIKey)
+		req.Header.Set("Content-Type", "application/json")
+		return req, nil
+	})
 	if err != nil {
 		return err
 	}

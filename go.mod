@@ -3,6 +3,7 @@ module watch-sync
 go 1.26.5
 
 require (
+	github.com/joho/godotenv v1.5.1
 	github.com/starfederation/datastar-go v1.2.2
 	modernc.org/sqlite v1.55.0
 )

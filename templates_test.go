@@ -118,3 +118,27 @@ func TestDetailCreatorLine(t *testing.T) {
 		t.Fatalf("expected director line, got:\n%s", frag)
 	}
 }
+
+func TestDetailLinks(t *testing.T) {
+	it := Item{ProviderID: "tt0111161", Type: Movie, Title: "The Shawshank Redemption"}
+
+	// IMDb link is deterministic from the stored id and always present.
+	frag := renderFrag(t, "detail", detailData{
+		Row: libraryRowFor(it), Meta: CinMeta{}, HasMeta: true,
+	})
+	if !strings.Contains(frag, `href="https://www.imdb.com/title/tt0111161/"`) {
+		t.Fatalf("expected IMDb link, got:\n%s", frag)
+	}
+
+	// Trailer link only renders when a trailer URL is present.
+	if strings.Contains(frag, "Trailer") {
+		t.Fatalf("did not expect trailer link without a trailer, got:\n%s", frag)
+	}
+	frag = renderFrag(t, "detail", detailData{
+		Row: libraryRowFor(it), HasMeta: true,
+		Meta: CinMeta{TrailerURL: "https://www.youtube.com/watch?v=PLl99DlL6b4"},
+	})
+	if !strings.Contains(frag, `href="https://www.youtube.com/watch?v=PLl99DlL6b4"`) {
+		t.Fatalf("expected trailer link, got:\n%s", frag)
+	}
+}

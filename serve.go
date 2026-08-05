@@ -9,15 +9,21 @@ import (
 	"io/fs"
 	"log"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/joho/godotenv"
 	"github.com/starfederation/datastar-go/datastar"
 )
 
 //go:embed static
 var staticEmbed embed.FS
+
+// metadataPace spaces out background metadata fetches during a one-off
+// backfill (~3 requests/s), conservative against the public sources' limits.
+const metadataPace = 300 * time.Millisecond
 
 // staticFS is rooted at the embedded static/ dir, so asset paths like
 // /app.css resolve directly (the shell references root-relative paths).
@@ -39,12 +45,36 @@ type Server struct {
 	// runMu serializes engine runs (UI actions vs the auto-sync ticker) so
 	// two runs can never interleave on the single sqlite connection.
 	runMu sync.Mutex
+	// prewarmMu + prewarming single-flight the metadata prewarm: at most one
+	// background prewarm runs at a time, and overlapping triggers are dropped.
+	prewarmMu  sync.Mutex
+	prewarming bool
 }
 
 func NewServer(st *Store, dev bool) *Server {
+	configureTMDB(st)
 	eng := &Engine{Store: st}
 	eng.Client = makeClientFunc(st, dev)
 	return &Server{store: st, eng: eng, tmpl: parseTemplates()}
+}
+
+// configureTMDB opts the TMDB metadata fallback in/out from the settings-stored
+// key. A TMDB_KEY env var (or .env file) takes precedence for keyless CLI
+// setups; otherwise the settings table drives it. An empty or absent key leaves
+// TMDB disabled; the metadata chain then treats it as an absent source rather
+// than an error.
+func configureTMDB(st *Store) {
+	_ = godotenv.Load() // loads ./.env when present; never overrides existing env
+	if k := os.Getenv("TMDB_KEY"); k != "" {
+		SetTMDBKey(k)
+		return
+	}
+	if v, ok, _ := st.GetSetting("tmdb.api_key"); ok {
+		var k string
+		if json.Unmarshal(v, &k) == nil {
+			SetTMDBKey(k)
+		}
+	}
 }
 
 func parseTemplates() *template.Template {
@@ -99,15 +129,15 @@ func runServe(dbPath, addr string, dev bool) {
 		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 			defer cancel()
-			for _, it := range demoItems() {
-				if m, err := cachedMeta(ctx, st, it); err != nil {
-					log.Printf("[demo] metadata %s: %v", it.ProviderID, err)
-				} else if m.Name != "" {
-					log.Printf("[demo] cached metadata %s (%s)", it.ProviderID, m.Name)
-				}
-			}
+			// Smart-batch ratings first (one agregarr request per ≤100 titles),
+			// then per-item static metadata; the same prewarm path real runs use.
+			sv.prewarm(ctx, demoItems())
 		}()
 	}
+	// One-shot backfill so existing library rows get their metadata without
+	// waiting for a detail view. Fresh entries are skipped (TTL), so this is
+	// a no-op once the cache is warm.
+	go sv.prewarmLibrary()
 	go autoSyncLoop(sv)
 
 	mux := http.NewServeMux()
@@ -207,6 +237,14 @@ func (s *Server) health() []healthStatus {
 		}
 		out = append(out, hs)
 	}
+	// TMDB isn't a push service; it's a metadata fallback, surfaced here so the
+	// settings view confirms the key is wired.
+	tmdb := healthStatus{Service: "tmdb", Msg: "metadata fallback"}
+	if tmdbKey() != "" {
+		tmdb.OK = true
+		tmdb.Msg = "configured"
+	}
+	out = append(out, tmdb)
 	return out
 }
 
@@ -305,8 +343,74 @@ func autoSyncLoop(s *Server) {
 		res := s.eng.Run(ctx, false)
 		s.runMu.Unlock()
 		_ = s.persistRun(res)
+		// Newly pulled rows may lack metadata; hydrate them in the background.
+		s.prewarmLibrary()
 		cancel()
 	}
+}
+
+// prewarm enriches the metadata caches for a set of items: ratings first via
+// the smart-batched prewarmRatings (one agregarr request per ≤100 titles),
+// then per-item static metadata through the Cinemeta → TVmaze → TMDB chain.
+// It is single-flight — a prewarm already in progress causes the call to be a
+// no-op — and only touches items whose caches are stale or missing (TTL in
+// cache.go), so steady-state triggers are cheap. Fetches are paced so a
+// one-off backfill stays well under the public sources' rate limits; the 429s
+// that still slip through are retried with backoff by doWithRetry.
+func (s *Server) prewarm(ctx context.Context, items []Item) {
+	s.prewarmMu.Lock()
+	if s.prewarming {
+		s.prewarmMu.Unlock()
+		return
+	}
+	s.prewarming = true
+	s.prewarmMu.Unlock()
+	defer func() {
+		s.prewarmMu.Lock()
+		s.prewarming = false
+		s.prewarmMu.Unlock()
+	}()
+
+	s.store.prewarmRatings(ctx, items)
+
+	var lastFetch time.Time
+	for _, it := range items {
+		key := itemMetaKey(it)
+		if _, t, ok, _ := s.store.GetCache(string(KindStaticMeta), key); ok && time.Since(t) < s.store.ttlFor(KindStaticMeta) {
+			continue // still fresh; nothing to fetch
+		}
+		if d := time.Until(lastFetch.Add(metadataPace)); d > 0 {
+			select {
+			case <-time.After(d):
+			case <-ctx.Done():
+				return
+			}
+		}
+		if _, err := cachedMeta(ctx, s.store, it); err != nil {
+			log.Printf("prewarm metadata %s: %v", it.Key(), err)
+		}
+		lastFetch = time.Now()
+	}
+}
+
+// prewarmLibrary kicks off a one-shot background prewarm for every library
+// row. Single-flight and TTL-filtered, so concurrent triggers collapse to one
+// cheap pass and re-runs are no-ops once the cache is warm.
+func (s *Server) prewarmLibrary() {
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+		defer cancel()
+		rows, err := s.store.ListLibrary("", "", "")
+		if err != nil {
+			log.Printf("prewarm library: %v", err)
+			return
+		}
+		items := make([]Item, 0, len(rows))
+		for _, r := range rows {
+			items = append(items, r.Item)
+		}
+		s.prewarm(ctx, items)
+	}()
 }
 
 func readInterval(st *Store) (int, error) {
@@ -454,6 +558,8 @@ func (s *Server) streamRun(w http.ResponseWriter, r *http.Request, dry bool) {
 	res := s.eng.Run(r.Context(), dry)
 	s.runMu.Unlock()
 	_ = s.persistRun(res)
+	// Hydrate metadata for any rows the pull added/updated.
+	s.prewarmLibrary()
 	_ = sse.PatchElements(renderLogs(s, res), datastar.WithModeInner(), datastar.WithSelector("#actions"))
 	_ = sse.PatchElements(s.dashboardFrag(), datastar.WithModeInner(), datastar.WithSelector("#dashboard"))
 	_ = sse.PatchSignals(mustJSON(map[string]any{"busy": false, "toast": toastMsg(dry, res)}))
@@ -635,6 +741,9 @@ func (s *Server) applySettings(sig map[string]any) (string, bool) {
 	if _, changed := sig["token"]; changed {
 		s.loadToken()
 	}
+	if _, changed := sig["tmdb.api_key"]; changed {
+		SetTMDBKey(strOr(sig["tmdb.api_key"]))
+	}
 	return "Saved", true
 }
 
@@ -668,7 +777,7 @@ func knownSetting(key string) bool {
 	switch key {
 	case "jellyfin.url", "jellyfin.api_key", "jellyfin.user_id", "jellyfin.push",
 		"stremio.auth_key", "stremio.push", "trakt.client_id", "trakt.access_token",
-		"sync_progress", "interval", "token", "theme":
+		"tmdb.api_key", "sync_progress", "interval", "token", "theme":
 		return true
 	}
 	return false
@@ -766,7 +875,7 @@ func mustJSON(v any) []byte {
 func settingsValues(settings map[string]json.RawMessage) map[string]any {
 	out := map[string]any{
 		"jellyfin.push": true, "stremio.push": true, "sync_progress": true,
-		"interval": 0, "theme": "system",
+		"interval": 0, "theme": "system", "tmdb.api_key": "",
 	}
 	for k, v := range settings {
 		if strings.HasPrefix(k, "_") {

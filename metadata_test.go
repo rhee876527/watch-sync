@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
@@ -40,14 +41,16 @@ func testTVmazeServer(t *testing.T, handler http.HandlerFunc) {
 	})
 }
 
-func testWikidataServer(t *testing.T, handler http.HandlerFunc) {
+func testTMDBServer(t *testing.T, handler http.HandlerFunc) {
 	t.Helper()
-	old := wikidataQueryAPI
+	oldAPI, oldKey := tmdbAPI, tmdbKey()
 	srv := httptest.NewServer(handler)
-	wikidataQueryAPI = srv.URL
+	tmdbAPI = srv.URL
+	SetTMDBKey("test-key")
 	t.Cleanup(func() {
 		srv.Close()
-		wikidataQueryAPI = old
+		tmdbAPI = oldAPI
+		SetTMDBKey(oldKey)
 	})
 }
 
@@ -121,13 +124,13 @@ func TestCachedMetaUsesFreshCache(t *testing.T) {
 func TestCachedMetaFallsBackToStale(t *testing.T) {
 	st := mustOpen(t)
 	defer st.Close()
-	oldCine, oldWiki := cinemetaAPI, wikidataQueryAPI
+	oldCine, oldTmdb := cinemetaAPI, tmdbAPI
 	down := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "boom", 500)
 	}))
 	cinemetaAPI = down.URL
-	wikidataQueryAPI = down.URL // movies skip TVmaze but hit Wikidata
-	defer func() { down.Close(); cinemetaAPI, wikidataQueryAPI = oldCine, oldWiki }()
+	tmdbAPI = down.URL // movies skip TVmaze but hit TMDB
+	defer func() { down.Close(); cinemetaAPI, tmdbAPI = oldCine, oldTmdb }()
 
 	// Insert a stale cache entry directly (1 day + 1s old).
 	stale := CinMeta{ID: "tt0068646", Name: "The Godfather", ReleaseInfo: "1972"}
@@ -135,8 +138,8 @@ func TestCachedMetaFallsBackToStale(t *testing.T) {
 		t.Fatalf("seed cache: %v", err)
 	}
 	// Backdate fetched_at so the entry is stale.
-	_, _ = st.db.Exec(`UPDATE cache SET fetched_at = ? WHERE kind = 'meta' AND cache_key = 'movie:tt0068646'`,
-		time.Now().Add(-25*time.Hour).UTC().Format(time.RFC3339))
+	_, _ = st.db.Exec(`UPDATE cache SET fetched_at = ? WHERE kind = 'meta' AND cache_key = ?`,
+		time.Now().Add(-25*time.Hour).UTC().Format(time.RFC3339), itemMetaKey(Item{ProviderID: "tt0068646", Type: Movie}))
 
 	m, err := cachedMeta(context.Background(), st, Item{ProviderID: "tt0068646", Type: Movie})
 	if err != nil {
@@ -184,25 +187,33 @@ func TestFetchTVmaze(t *testing.T) {
 	}
 }
 
-func TestFetchWikidata(t *testing.T) {
-	testWikidataServer(t, func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/sparql" {
-			t.Errorf("unexpected path %q", r.URL.Path)
+func TestFetchTMDB(t *testing.T) {
+	testTMDBServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("api_key") == "" {
+			t.Errorf("missing api_key")
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"head":{"vars":["itemLabel","desc","releasedate","runtime","runtimeUnit","poster","genres","cast"]},
-			"results":{"bindings":[{
-			"item":{"type":"uri","value":"http://www.wikidata.org/entity/Q1378"},
-			"itemLabel":{"type":"literal","value":"The Shawshank Redemption"},
-			"desc":{"type":"literal","value":"1994 film by Frank Darabont"},
-			"releasedate":{"type":"literal","value":"1994-09-23"},
-			"runtime":{"type":"literal","value":"142"},
-			"runtimeUnit":{"type":"uri","value":"http://www.wikidata.org/entity/Q7727"},
-			"poster":{"type":"uri","value":"http://commons.wikimedia.org/wiki/Special:FilePath/The_Shawshank_Redemption_poster.jpg"},
-			"genres":{"type":"literal","value":"Drama|Crime film"},
-			"cast":{"type":"literal","value":"Tim Robbins|Morgan Freeman|Bob Gunton"}}]}}`))
+		switch {
+		case r.URL.Path == "/find/tt0111161":
+			_, _ = w.Write([]byte(`{"movie_results":[{"id":207,"title":"The Shawshank Redemption",
+				"overview":"Two imprisoned men bond over a number of years.",
+				"poster_path":"/9O7gLzmreU0GhGJkfyvZ3rlbiBV.jpg","backdrop_path":"/o9GqrAyoRhs0h2a9hFrVkuULaFU.jpg",
+				"release_date":"1994-09-23","vote_average":8.7}],"tv_results":[]}`))
+		case r.URL.Path == "/movie/207":
+			_, _ = w.Write([]byte(`{"runtime":142,"release_date":"1994-09-23",
+				"genres":[{"id":18,"name":"Drama"},{"id":80,"name":"Crime"}]}`))
+		case r.URL.Path == "/movie/207/videos":
+			_, _ = w.Write([]byte(`{"results":[{"key":"PLl99DlL6b4","site":"YouTube","type":"Trailer"},
+				{"key":"SHOWCASE","site":"YouTube","type":"Clip"}]}`))
+		case r.URL.Path == "/movie/207/credits":
+			_, _ = w.Write([]byte(`{"cast":[{"name":"Tim Robbins"},{"name":"Morgan Freeman"}],
+				"crew":[{"job":"Director","name":"Frank Darabont"},{"job":"Writer","name":"Stephen King"}]}`))
+		default:
+			t.Errorf("unexpected path %q", r.URL.Path)
+			http.Error(w, "not found", 404)
+		}
 	})
-	m, err := fetchWikidata(context.Background(), "movie", "tt0111161")
+	m, err := fetchTMDB(context.Background(), "movie", "tt0111161")
 	if err != nil {
 		t.Fatalf("fetch: %v", err)
 	}
@@ -215,13 +226,18 @@ func TestFetchWikidata(t *testing.T) {
 	if len(m.Genres) != 2 || m.Genres[0] != "Drama" {
 		t.Fatalf("genres: %v", m.Genres)
 	}
-	if len(m.Cast) != 3 || m.Cast[0] != "Tim Robbins" {
+	if len(m.Cast) != 2 || m.Cast[0] != "Tim Robbins" {
 		t.Fatalf("cast: %v", m.Cast)
 	}
-	// Wikidata never supplies a poster (P18 is unreliable: graffiti shots,
-	// logos, double-escaped URLs). The UI falls back to the metahub URL.
-	if m.Poster != "" {
-		t.Fatalf("expected empty poster from Wikidata, got %q", m.Poster)
+	if len(m.Director) != 1 || m.Director[0] != "Frank Darabont" {
+		t.Fatalf("director: %v", m.Director)
+	}
+	// Posters are absolute TMDB image URLs built from poster_path.
+	if !strings.HasPrefix(m.Poster, "https://image.tmdb.org/t/p/") || !strings.Contains(m.Poster, "/9O7gLzmreU0GhGJkfyvZ3rlbiBV.jpg") {
+		t.Fatalf("poster: %q", m.Poster)
+	}
+	if m.TrailerURL != "https://www.youtube.com/watch?v=PLl99DlL6b4" {
+		t.Fatalf("trailer: %q", m.TrailerURL)
 	}
 }
 
@@ -258,16 +274,25 @@ func TestCachedMetaFallsBackToTVmaze(t *testing.T) {
 	}
 }
 
-func TestCachedMetaFallsBackToWikidata(t *testing.T) {
+func TestCachedMetaFallsBackToTMDB(t *testing.T) {
 	st := mustOpen(t)
 	defer st.Close()
 	testCinemetaServer(t, func(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "down", 500)
 	})
-	testWikidataServer(t, func(w http.ResponseWriter, r *http.Request) {
+	testTMDBServer(t, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"head":{"vars":["itemLabel"]},
-			"results":{"bindings":[{"itemLabel":{"type":"literal","value":"For a Few Dollars More"}}]}}`))
+		switch {
+		case r.URL.Path == "/find/tt0059578":
+			_, _ = w.Write([]byte(`{"movie_results":[{"id":1,"title":"For a Few Dollars More","release_date":"1965-12-30"}],"tv_results":[]}`))
+		case r.URL.Path == "/movie/1":
+			_, _ = w.Write([]byte(`{"runtime":132,"release_date":"1965-12-30","genres":[]}`))
+		case strings.HasSuffix(r.URL.Path, "/videos") || strings.HasSuffix(r.URL.Path, "/credits"):
+			_, _ = w.Write([]byte(`{"results":[]}`))
+		default:
+			t.Errorf("unexpected path %q", r.URL.Path)
+			http.Error(w, "not found", 404)
+		}
 	})
 	testAgregarrServer(t, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -275,10 +300,10 @@ func TestCachedMetaFallsBackToWikidata(t *testing.T) {
 	})
 	m, err := cachedMeta(context.Background(), st, Item{ProviderID: "tt0059578", Type: Movie})
 	if err != nil {
-		t.Fatalf("expected wikidata fallback, got %v", err)
+		t.Fatalf("expected tmdb fallback, got %v", err)
 	}
 	if m.Name != "For a Few Dollars More" {
-		t.Fatalf("expected wikidata meta, got %+v", m)
+		t.Fatalf("expected tmdb meta, got %+v", m)
 	}
 	if m.ImdbRating != "7.5" {
 		t.Fatalf("expected agregarr rating fill, got %q", m.ImdbRating)
@@ -315,38 +340,113 @@ func TestFetchAgregarrRatingNull(t *testing.T) {
 	}
 }
 
-func TestFormatRuntime(t *testing.T) {
+func TestFetchRatingsBatch(t *testing.T) {
+	calls := 0
+	testAgregarrServer(t, func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if calls != 1 {
+			t.Errorf("expected a single batched request, got %d", calls)
+		}
+		got := r.URL.Query()["id"]
+		if len(got) != 3 {
+			t.Fatalf("expected 3 ids in one request, got %v", got)
+		}
+		seen := map[string]bool{}
+		for _, id := range got {
+			seen[id] = true
+		}
+		for _, id := range []string{"tt0111161", "tt0068646", "tt0468569"} {
+			if !seen[id] {
+				t.Errorf("missing id %q in batch %v", id, got)
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`[
+			{"imdbId":"tt0111161","rating":9.3,"votes":2800000},
+			{"imdbId":"tt0068646","rating":9.2,"votes":1900000},
+			{"imdbId":"tt9999999","rating":null,"votes":null}
+		]`))
+	})
+	m, err := fetchRatingsBatch(context.Background(), []string{"tt0111161", "tt0068646", "tt0068646", "tt0468569"})
+	if err != nil {
+		t.Fatalf("batch: %v", err)
+	}
+	if m["tt0111161"] != "9.3" || m["tt0068646"] != "9.2" {
+		t.Fatalf("batch ratings: %v", m)
+	}
+	if _, ok := m["tt0468569"]; ok {
+		t.Fatalf("expected missing/absent id omitted, got %v", m)
+	}
+}
+
+func TestPrewarmRatings(t *testing.T) {
+	st := mustOpen(t)
+	defer st.Close()
+	calls := 0
+	testAgregarrServer(t, func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		ids := r.URL.Query()["id"]
+		w.Header().Set("Content-Type", "application/json")
+		var out []string
+		for _, id := range ids {
+			out = append(out, `{"imdbId":"`+id+`","rating":9.1,"votes":100}`)
+		}
+		_, _ = w.Write([]byte("[" + strings.Join(out, ",") + "]"))
+	})
+	items := []Item{
+		{ProviderID: "tt0111161", Type: Movie},
+		{ProviderID: "tt0068646", Type: Movie},
+		{ProviderID: "tt0903747", Type: Episode}, // episodes share the series key
+	}
+	st.prewarmRatings(context.Background(), items)
+	if calls != 1 {
+		t.Fatalf("expected 1 batched prewarm request, got %d", calls)
+	}
+	// All rows cached: fresh entries mean a second prewarm is a no-op.
+	st.prewarmRatings(context.Background(), items)
+	if calls != 1 {
+		t.Fatalf("expected no refetch on fresh cache, got %d calls", calls)
+	}
+	if b, _, ok, _ := st.GetCache(string(KindRating), itemMetaKey(items[0])); !ok || string(b) != "9.1" {
+		t.Fatalf("rating not cached for movie: %q ok=%v", b, ok)
+	}
+	if b, _, ok, _ := st.GetCache(string(KindRating), itemMetaKey(items[2])); !ok || string(b) != "9.1" {
+		t.Fatalf("rating not cached for episode (series key): %q ok=%v", b, ok)
+	}
+}
+
+func TestFormatTMDBRuntime(t *testing.T) {
 	cases := []struct {
-		value, unit string
-		want        string
+		minutes int
+		want    string
 	}{
-		{"142", "http://www.wikidata.org/entity/Q7727", "2h 22m"},   // minutes
-		{"8520", "http://www.wikidata.org/entity/Q11574", "2h 22m"}, // seconds
-		{"2", "http://www.wikidata.org/entity/Q25235", "2h 00m"},    // hours
-		{"45", "http://www.wikidata.org/entity/Q7727", "0h 45m"},
-		{"142", "", ""}, // unit unknown
-		{"142", "http://www.wikidata.org/entity/Q99999", ""}, // unsupported unit
-		{"abc", "http://www.wikidata.org/entity/Q7727", ""},
-		{"0", "http://www.wikidata.org/entity/Q7727", ""},
+		{142, "2h 22m"},
+		{120, "2h 00m"},
+		{45, "0h 45m"},
+		{0, ""},
+		{-5, ""},
 	}
 	for _, c := range cases {
-		if got := formatRuntime(c.value, c.unit); got != c.want {
-			t.Errorf("formatRuntime(%q, %q) = %q, want %q", c.value, c.unit, got, c.want)
+		if got := formatTMDBRuntime(c.minutes); got != c.want {
+			t.Errorf("formatTMDBRuntime(%d) = %q, want %q", c.minutes, got, c.want)
 		}
 	}
 }
 
-func TestFetchWikidataCreator(t *testing.T) {
-	testWikidataServer(t, func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/sparql" {
-			t.Errorf("unexpected path %q", r.URL.Path)
-		}
+func TestFetchTMDBCreator(t *testing.T) {
+	testTMDBServer(t, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"head":{"vars":["creators"]},
-			"results":{"bindings":[{
-			"creators":{"type":"literal","value":"Vince Gilligan|Peter Gould"}}]}}`))
+		switch r.URL.Path {
+		case "/find/tt0903747":
+			_, _ = w.Write([]byte(`{"tv_results":[{"id":1418,"name":"Breaking Bad"}],"movie_results":[]}`))
+		case "/tv/1418":
+			_, _ = w.Write([]byte(`{"created_by":[{"id":17012,"name":"Vince Gilligan"},{"id":17012,"name":"Peter Gould"}]}`))
+		default:
+			t.Errorf("unexpected path %q", r.URL.Path)
+			http.Error(w, "not found", 404)
+		}
 	})
-	creators, err := fetchWikidataCreator(context.Background(), "tt0903747")
+	creators, err := fetchTMDBCreator(context.Background(), "tt0903747")
 	if err != nil {
 		t.Fatalf("fetch: %v", err)
 	}
@@ -407,10 +507,19 @@ func TestMergeTVmazeCast(t *testing.T) {
 			http.Error(w, "not found", 404)
 		}
 	})
-	testWikidataServer(t, func(w http.ResponseWriter, r *http.Request) {
+	testTMDBServer(t, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"head":{"vars":["creators"]},
-			"results":{"bindings":[{"creators":{"type":"literal","value":"David Benioff"}}]}}`))
+		switch r.URL.Path {
+		case "/find/tt0944947":
+			_, _ = w.Write([]byte(`{"tv_results":[{"id":1399,"name":"Game of Thrones"}],"movie_results":[]}`))
+		case "/tv/1399":
+			_, _ = w.Write([]byte(`{"created_by":[{"id":1,"name":"David Benioff"}]}`))
+		case "/tv/1399/videos", "/tv/1399/credits":
+			_, _ = w.Write([]byte(`{"results":[]}`))
+		default:
+			t.Errorf("unexpected path %q", r.URL.Path)
+			http.Error(w, "not found", 404)
+		}
 	})
 	testAgregarrServer(t, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -538,8 +647,8 @@ func TestSeriesReleaseInfo(t *testing.T) {
 func TestCinemetaWriterFillsCreator(t *testing.T) {
 	// Cinemeta carries a series' creators in "writer" (not "creator"); that
 	// must map onto Creator so the detail view shows "Created by", and a
-	// still-running series' release info must read "1989-∞". (GoT never
-	// happens here — the wikidata fallback stays untested by this path.)
+	// still-running series' release info must read "1989-∞". (The TMDB
+	// created_by fallback stays untested by this path.)
 	testCinemetaServer(t, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"meta":{"id":"tt0096697","name":"The Simpsons","type":"series",
@@ -580,5 +689,100 @@ func TestCinemetaWriterFillsCreator(t *testing.T) {
 	}
 	if m.ReleaseInfo != "1989-∞" {
 		t.Fatalf("releaseInfo = %q, want %q", m.ReleaseInfo, "1989-∞")
+	}
+}
+
+func TestTMDBTrailerFiltersClips(t *testing.T) {
+	// TMDB /videos sorts clips and featurettes before trailers; only a YouTube
+	// "Trailer" entry is acceptable.
+	testTMDBServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/find/tt0111161":
+			_, _ = w.Write([]byte(`{"movie_results":[{"id":207,"title":"Shawshank"}],"tv_results":[]}`))
+		case r.URL.Path == "/movie/207/videos":
+			_, _ = w.Write([]byte(`{"results":[
+				{"key":"AAAAA","site":"YouTube","type":"Clip"},
+				{"key":"BBBBB","site":"Vimeo","type":"Trailer"},
+				{"key":"PLl99DlL6b4","site":"YouTube","type":"Trailer"}]}`))
+		default:
+			_, _ = w.Write([]byte(`{"results":[],"runtime":0,"genres":[],"cast":[],"crew":[]}`))
+		}
+	})
+	m, err := fetchTMDB(context.Background(), "movie", "tt0111161")
+	if err != nil {
+		t.Fatalf("fetch: %v", err)
+	}
+	if m.TrailerURL != "https://www.youtube.com/watch?v=PLl99DlL6b4" {
+		t.Fatalf("trailer should skip the clip and the Vimeo trailer, got %q", m.TrailerURL)
+	}
+}
+
+func TestCinemetaTrailerParsing(t *testing.T) {
+	// Cinemeta trails its "trailers" with non-trailer types; the first real
+	// trailer must win, and the deprecated {url} form must be accepted.
+	cases := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{"source-form", `{"meta":{"id":"tt0111161","name":"Shawshank","type":"movie",
+			"trailers":[{"source":"CLIPKEY","type":"Clip"},{"source":"TRAILERKEY","type":"Trailer"},
+			{"source":"SHOWKEY","type":"Opening Credits"}]}}`, "https://www.youtube.com/watch?v=TRAILERKEY"},
+		{"deprecated-url-form", `{"meta":{"id":"tt0111161","name":"Shawshank","type":"movie",
+			"trailers":[{"url":"https://www.youtube.com/watch?v=PLl99DlL6b4"}]}}`, "https://www.youtube.com/watch?v=PLl99DlL6b4"},
+		{"none", `{"meta":{"id":"tt0111161","name":"Shawshank","type":"movie","trailers":[]}}`, ""},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			testCinemetaServer(t, func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(c.raw))
+			})
+			m, err := fetchCinemeta(context.Background(), "movie", "tt0111161")
+			if err != nil {
+				t.Fatalf("fetch: %v", err)
+			}
+			if m.TrailerURL != c.want {
+				t.Fatalf("trailer = %q, want %q", m.TrailerURL, c.want)
+			}
+		})
+	}
+}
+
+func TestFetchTMDBNoKey(t *testing.T) {
+	// No key injected → the TMDB step reports an error so the chain treats it
+	// as "no source" rather than crashing.
+	oldKey := tmdbKey()
+	SetTMDBKey("")
+	defer SetTMDBKey(oldKey)
+	if _, err := fetchTMDB(context.Background(), "movie", "tt0111161"); err == nil {
+		t.Fatal("expected error when no TMDB key is set")
+	}
+}
+
+func TestEnrichTMDBFillsMovieDirectorAndTrailer(t *testing.T) {
+	// Cinemeta covered a movie but left Director and Trailer empty; enrichTMDB
+	// backfills both from TMDB.
+	m := CinMeta{ID: "tt0111161", Name: "The Shawshank Redemption", Type: "movie"}
+	testTMDBServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/find/tt0111161":
+			_, _ = w.Write([]byte(`{"movie_results":[{"id":207,"title":"The Shawshank Redemption"}],"tv_results":[]}`))
+		case r.URL.Path == "/movie/207/videos":
+			_, _ = w.Write([]byte(`{"results":[{"key":"PLl99DlL6b4","site":"YouTube","type":"Trailer"}]}`))
+		case r.URL.Path == "/movie/207/credits":
+			_, _ = w.Write([]byte(`{"cast":[],"crew":[{"job":"Director","name":"Frank Darabont"}]}`))
+		default:
+			http.Error(w, "not found", 404)
+		}
+	})
+	enrichTMDB(context.Background(), "tt0111161", &m)
+	if m.TrailerURL != "https://www.youtube.com/watch?v=PLl99DlL6b4" {
+		t.Fatalf("trailer not filled: %q", m.TrailerURL)
+	}
+	if len(m.Director) != 1 || m.Director[0] != "Frank Darabont" {
+		t.Fatalf("director not filled: %v", m.Director)
 	}
 }

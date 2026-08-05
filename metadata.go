@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"html"
+	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -17,11 +19,22 @@ import (
 
 // All metadata sources are overridable in tests.
 var (
-	cinemetaAPI      = "https://v3-cinemeta.strem.io"
-	tvmazeAPI        = "https://api.tvmaze.com"
-	wikidataQueryAPI = "https://query.wikidata.org"
-	agregarrAPI      = "https://api.agregarr.org"
+	cinemetaAPI = "https://v3-cinemeta.strem.io"
+	tvmazeAPI   = "https://api.tvmaze.com"
+	tmdbAPI     = "https://api.themoviedb.org/3"
+	agregarrAPI = "https://api.agregarr.org"
 )
+
+// tmdbKeyVal holds the TMDB API key loaded from the settings table (never
+// hard-coded or logged). Empty means TMDB is disabled and its metadata steps
+// are skipped, not an error.
+var tmdbKeyVal string
+
+// SetTMDBKey wires the TMDB API key. The serve path calls it once at startup
+// from settings["tmdb.api_key"]; tests inject a key directly.
+func SetTMDBKey(k string) { tmdbKeyVal = k }
+
+func tmdbKey() string { return tmdbKeyVal }
 
 // sharedTransport reuses connections across requests so per-source clients
 // don't leave idle sockets open (the TVmaze docs explicitly ask for this).
@@ -58,6 +71,37 @@ type CinMeta struct {
 	Director    []string `json:"director"`
 	Creator     []string `json:"creator"` // series creators
 	Writer      []string `json:"writer"`  // Cinemeta's creator list for series ("created by")
+	// Trailers is Cinemeta's raw trailer list ({source,type} objects; the
+	// deprecation warning says these may become stream objects with a "url").
+	TrailerURL string `json:"trailer"` // final trailer, a watchable URL
+	Trailers   []struct {
+		Source string `json:"source"`
+		Type   string `json:"type"`
+		URL    string `json:"url"`
+	} `json:"trailers"`
+}
+
+// cinemetaTrailer extracts the first real trailer from Cinemeta's "trailers"
+// list. Cinemeta ships clips/featurettes first, so only entries whose type is
+// "Trailer" qualify; a "url" field is accepted as a fallback for the
+// deprecated stream-object form.
+func cinemetaTrailer(ts []struct {
+	Source string `json:"source"`
+	Type   string `json:"type"`
+	URL    string `json:"url"`
+}) string {
+	for _, t := range ts {
+		if t.Type != "" && t.Type != "Trailer" {
+			continue
+		}
+		if t.Source != "" {
+			return "https://www.youtube.com/watch?v=" + t.Source
+		}
+		if t.URL != "" {
+			return t.URL
+		}
+	}
+	return ""
 }
 
 func itemMetaType(it Item) string {
@@ -67,18 +111,21 @@ func itemMetaType(it Item) string {
 	return "series" // episodes and series share the series record
 }
 
-func itemMetaKey(it Item) string { return itemMetaType(it) + ":" + it.ProviderID }
+// itemMetaKey is the static-meta cache key. The "v2" prefix invalidates
+// entries written by pre-TMDB builds so the new fields (trailer, TMDB-backed
+// creator/director fallbacks) refetch on the first run after the upgrade.
+func itemMetaKey(it Item) string {
+	return "meta:v2:" + itemMetaType(it) + ":" + it.ProviderID
+}
 
 // fetchCinemeta GETs v3-cinemeta.strem.io/meta/{type}/{id}.json (public, no
 // auth) and flattens cast to names. Per the Stremio addon protocol, the
 // "meta" field may be a single object or an array, so both are accepted.
 func fetchCinemeta(ctx context.Context, mtype, id string) (CinMeta, error) {
 	u := fmt.Sprintf("%s/meta/%s/%s.json", cinemetaAPI, url.PathEscape(mtype), url.PathEscape(id))
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
-	if err != nil {
-		return CinMeta{}, err
-	}
-	resp, err := newClient(15 * time.Second).Do(req)
+	resp, err := doWithRetry(ctx, newClient(15*time.Second), RetryConfig{}, func() (*http.Request, error) {
+		return http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	})
 	if err != nil {
 		return CinMeta{}, err
 	}
@@ -104,6 +151,7 @@ func fetchCinemeta(ctx context.Context, mtype, id string) (CinMeta, error) {
 		}
 		m := cm.CinMeta
 		m.Cast = flattenCinemetaCast(cm.Cast)
+		m.TrailerURL = cinemetaTrailer(m.Trailers)
 		return m, nil
 	}
 	trimmed := bytes.TrimSpace(raw.Meta)
@@ -158,11 +206,13 @@ func cachedMeta(ctx context.Context, st *Store, it Item) (CinMeta, error) {
 	return m, nil
 }
 
-// fetchMetadata tries Cinemeta first, then TVmaze (series only), then
-// Wikidata, returning the first source that yields usable data. Every source
-// is public and keyless, so nothing depends on optional clients or keys.
-// Wikidata lacks an IMDb rating, so that one field is filled afterwards from
-// the keyless agregarr ratings proxy when it is empty.
+// fetchMetadata tries Cinemeta first, then TVmaze (series only), then TMDB,
+// returning the first source that yields usable data. Every source is
+// keyless except TMDB, which needs the settings-stored key; an empty key makes
+// the TMDB step report "no source" so the chain degrades gracefully instead of
+// crashing. TMDB lacks an IMDb rating (its vote_average is a different scale),
+// so that one field is filled afterwards from the keyless agregarr ratings
+// proxy when it is empty.
 func fetchMetadata(ctx context.Context, it Item) (CinMeta, error) {
 	mtype := itemMetaType(it)
 	m, err := fetchCinemeta(ctx, mtype, it.ProviderID)
@@ -171,7 +221,7 @@ func fetchMetadata(ctx context.Context, it Item) (CinMeta, error) {
 			m, err = fetchTVmaze(ctx, it.ProviderID)
 		}
 		if err != nil || m.empty() {
-			m, err = fetchWikidata(ctx, mtype, it.ProviderID)
+			m, err = fetchTMDB(ctx, mtype, it.ProviderID)
 			if err != nil || m.empty() {
 				if err != nil {
 					return CinMeta{}, err
@@ -187,16 +237,17 @@ func fetchMetadata(ctx context.Context, it Item) (CinMeta, error) {
 	}
 	// Series have no director. Cinemeta carries their creators in its "writer"
 	// field (e.g. The Simpsons → James L. Brooks, Matt Groening, Sam Simon),
-	// which is richer than Wikidata's P170/P50 tagging, so map that onto
-	// Creator first. When Cinemeta has no writer, fall back to the Wikidata
-	// creator lookup (best effort — the detail view just omits the line if both
-	// are empty). Movies keep Director from Cinemeta instead.
+	// which is richer than TMDB's created_by for most shows, so map that onto
+	// Creator first. When Cinemeta has no writer, fall back to the TMDB
+	// created_by lookup (best effort — the detail view just omits the line if
+	// both are empty). Movies keep Director from Cinemeta, falling back to the
+	// TMDB credits Director role below.
 	if mtype == "series" {
 		if len(m.Creator) == 0 && len(m.Writer) > 0 {
 			m.Creator = m.Writer
 		}
 		if len(m.Creator) == 0 {
-			if c, cerr := fetchWikidataCreator(ctx, it.ProviderID); cerr == nil {
+			if c, cerr := fetchTMDBCreator(ctx, it.ProviderID); cerr == nil {
 				m.Creator = c
 			}
 		}
@@ -208,39 +259,128 @@ func fetchMetadata(ctx context.Context, it Item) (CinMeta, error) {
 		// a thin cast, merge in TVmaze's so the detail view stays rich.
 		mergeTVmazeCast(ctx, it.ProviderID, &m)
 	}
+	// Trailer: Cinemeta's trailers[] is the primary source; TMDB's /videos
+	// covers the rest. Movie director falls back to TMDB credits when Cinemeta
+	// lacked one.
+	if m.TrailerURL == "" || (mtype == "movie" && len(m.Director) == 0) {
+		enrichTMDB(ctx, it.ProviderID, &m)
+	}
 	return m, nil
 }
 
+// agregarrMaxIDs is the API's documented cap on IMDb ids per request
+// (github.com/agregarr/imdb-ratings-api).
+const agregarrMaxIDs = 100
+
 // fetchAgregarrRating asks the keyless agregarr proxy (backed by IMDb's
-// official title.ratings dataset) for an item's IMDb rating.
+// official title.ratings dataset) for a single item's IMDb rating. It is a
+// batch-of-one wrapper over fetchRatingsBatch.
 func fetchAgregarrRating(ctx context.Context, imdbID string) (string, error) {
-	u := fmt.Sprintf("%s/api/ratings?id=%s", agregarrAPI, url.QueryEscape(imdbID))
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	m, err := fetchRatingsBatch(ctx, []string{imdbID})
 	if err != nil {
 		return "", err
 	}
-	req.Header.Set("User-Agent", userAgent)
-	resp, err := newClient(15 * time.Second).Do(req)
-	if err != nil {
-		return "", err
+	r, ok := m[imdbID]
+	if !ok {
+		return "", errors.New("agregarr: no rating for " + imdbID)
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("agregarr: HTTP %d", resp.StatusCode)
-	}
-	var out []struct {
-		ImdbID string   `json:"imdbId"`
-		Rating *float64 `json:"rating"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		return "", err
-	}
-	for _, r := range out {
-		if r.ImdbID == imdbID && r.Rating != nil && *r.Rating > 0 {
-			return fmt.Sprintf("%.1f", *r.Rating), nil
+	return r, nil
+}
+
+// fetchRatingsBatch asks the keyless agregarr proxy for the IMDb ratings of
+// many titles at once, up to agregarrMaxIDs per request (smart batching: one
+// round trip per chunk instead of one per title). It returns an id → rating
+// map, omitting ids the dataset has no positive rating for.
+func fetchRatingsBatch(ctx context.Context, ids []string) (map[string]string, error) {
+	uniq := make([]string, 0, len(ids))
+	seen := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		if id != "" && !seen[id] {
+			seen[id] = true
+			uniq = append(uniq, id)
 		}
 	}
-	return "", errors.New("agregarr: no rating for " + imdbID)
+	out := make(map[string]string, len(uniq))
+	for i := 0; i < len(uniq); i += agregarrMaxIDs {
+		end := i + agregarrMaxIDs
+		if end > len(uniq) {
+			end = len(uniq)
+		}
+		q := url.Values{}
+		for _, id := range uniq[i:end] {
+			q.Add("id", id)
+		}
+		u := fmt.Sprintf("%s/api/ratings?%s", agregarrAPI, q.Encode())
+		resp, err := doWithRetry(ctx, newClient(15*time.Second), RetryConfig{}, func() (*http.Request, error) {
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+			if err != nil {
+				return nil, err
+			}
+			req.Header.Set("User-Agent", userAgent)
+			return req, nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		if resp.StatusCode != http.StatusOK {
+			resp.Body.Close()
+			return nil, fmt.Errorf("agregarr: HTTP %d", resp.StatusCode)
+		}
+		var rows []struct {
+			ImdbID string   `json:"imdbId"`
+			Rating *float64 `json:"rating"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&rows); err != nil {
+			resp.Body.Close()
+			return nil, err
+		}
+		resp.Body.Close()
+		for _, r := range rows {
+			if r.Rating != nil && *r.Rating > 0 {
+				out[r.ImdbID] = fmt.Sprintf("%.1f", *r.Rating)
+			}
+		}
+	}
+	return out, nil
+}
+
+// prewarmRatings smart-batches IMDb ratings for a set of items (the library
+// rows): only the ones whose 24h rating cache is stale or missing are
+// requested, in chunks of up to agregarrMaxIDs per request, and each result is
+// written back to the cache. Per-item metadata paths then become pure cache
+// hits and never touch the network for ratings.
+func (s *Store) prewarmRatings(ctx context.Context, items []Item) {
+	type want struct{ key, id string }
+	seen := make(map[string]bool, len(items))
+	var wants []want
+	for _, it := range items {
+		key := itemMetaKey(it)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		if _, t, ok, _ := s.GetCache(string(KindRating), key); ok && time.Since(t) < s.ttlFor(KindRating) {
+			continue // still fresh
+		}
+		wants = append(wants, want{key: key, id: it.ProviderID})
+	}
+	if len(wants) == 0 {
+		return
+	}
+	ids := make([]string, 0, len(wants))
+	for _, w := range wants {
+		ids = append(ids, w.id)
+	}
+	ratings, err := fetchRatingsBatch(ctx, ids)
+	if err != nil {
+		log.Printf("prewarm ratings: %v", err)
+		return
+	}
+	for _, w := range wants {
+		if r, ok := ratings[w.id]; ok {
+			_ = s.SetCache(string(KindRating), w.key, []byte(r))
+		}
+	}
 }
 
 func (m CinMeta) empty() bool { return m.ID == "" && m.Name == "" }
@@ -304,22 +444,16 @@ type tvmazeShow struct {
 
 func tvmazeLookup(ctx context.Context, imdbID string) (tvmazeShow, error) {
 	u := fmt.Sprintf("%s/lookup/shows?imdb=%s", tvmazeAPI, url.QueryEscape(imdbID))
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
-	if err != nil {
-		return tvmazeShow{}, err
-	}
-	req.Header.Set("User-Agent", userAgent)
-	client := newClient(15 * time.Second)
-	var resp *http.Response
-	for attempt := 0; attempt < 2; attempt++ {
-		resp, err = client.Do(req)
-		if err == nil && resp.StatusCode == http.StatusTooManyRequests {
-			resp.Body.Close()
-			time.Sleep(2 * time.Second)
-			continue
+	// TVmaze rate limits to ~20 calls / 10s per IP and tells clients to simply
+	// back off a couple of seconds on 429, so Min matches that cadence.
+	resp, err := doWithRetry(ctx, newClient(15*time.Second), RetryConfig{Min: 2 * time.Second}, func() (*http.Request, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+		if err != nil {
+			return nil, err
 		}
-		break
-	}
+		req.Header.Set("User-Agent", userAgent)
+		return req, nil
+	})
 	if err != nil {
 		return tvmazeShow{}, err
 	}
@@ -339,12 +473,14 @@ func tvmazeLookup(ctx context.Context, imdbID string) (tvmazeShow, error) {
 
 func fetchTVmazeCast(ctx context.Context, showID int) ([]string, error) {
 	u := fmt.Sprintf("%s/shows/%d/cast", tvmazeAPI, showID)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("User-Agent", userAgent)
-	resp, err := newClient(15 * time.Second).Do(req)
+	resp, err := doWithRetry(ctx, newClient(15*time.Second), RetryConfig{Min: 2 * time.Second}, func() (*http.Request, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("User-Agent", userAgent)
+		return req, nil
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -404,126 +540,355 @@ func mergeTVmazeCast(ctx context.Context, imdbID string, m *CinMeta) {
 	m.Cast = merged
 }
 
-// fetchWikidata looks an item up by IMDb ID (property P345) via Wikidata's
-// public SPARQL endpoint. Keyless and very stable, but Wikidata carries no
-// IMDb rating, so ImdbRating stays empty here.
-func fetchWikidata(ctx context.Context, mtype, imdbID string) (CinMeta, error) {
-	q := `SELECT ?item ?itemLabel ?desc ?releasedate ?runtime ?runtimeUnit ?poster
-  (GROUP_CONCAT(DISTINCT ?genreLabel; SEPARATOR="|") AS ?genres)
-  (GROUP_CONCAT(DISTINCT ?actorLabel; SEPARATOR="|") AS ?cast)
-WHERE {
-  ?item wdt:P345 "` + imdbID + `" .
-  OPTIONAL { ?item wdt:P577 ?releasedate . }
-  OPTIONAL {
-    ?item p:P2047 ?durStmt .
-    ?durStmt ps:P2047 ?runtime .
-    ?durStmt psv:P2047/wikibase:quantityUnit ?runtimeUnit .
-  }
-  OPTIONAL { ?item rdfs:label ?itemLabel . FILTER(LANG(?itemLabel) = "en") }
-  OPTIONAL { ?item schema:description ?desc . FILTER(LANG(?desc) = "en") }
-  OPTIONAL { ?item wdt:P136 ?genre . OPTIONAL { ?genre rdfs:label ?genreLabel . FILTER(LANG(?genreLabel) = "en") } }
-  OPTIONAL { ?item wdt:P161 ?actor . OPTIONAL { ?actor rdfs:label ?actorLabel . FILTER(LANG(?actorLabel) = "en") } }
-  OPTIONAL { ?item wdt:P18 ?poster . }
-}
-GROUP BY ?item ?itemLabel ?desc ?releasedate ?runtime ?runtimeUnit ?poster
-LIMIT 1`
-	u := fmt.Sprintf("%s/sparql?query=%s&format=json", wikidataQueryAPI, url.QueryEscape(q))
-	rows, err := sparqlQuery(ctx, u)
-	if err != nil {
-		return CinMeta{}, err
-	}
-	if len(rows) == 0 {
-		return CinMeta{}, errors.New("wikidata: no item for " + imdbID)
-	}
-	row := rows[0]
-	val := func(k string) string {
-		if v, ok := row[k]; ok {
-			return v.Value
-		}
-		return ""
-	}
-	m := CinMeta{
-		ID:          imdbID,
-		Type:        mtype,
-		Name:        val("itemLabel"),
-		Description: val("desc"),
-	}
-	if m.Name == "" {
-		return CinMeta{}, errors.New("wikidata: empty item")
-	}
-	m.ReleaseInfo = yearOf(val("releasedate"))
-	m.Runtime = formatRuntime(val("runtime"), val("runtimeUnit"))
-	m.Genres = splitPipe(val("genres"))
-	m.Cast = splitPipe(val("cast"))
-	if len(m.Cast) > 12 {
-		m.Cast = m.Cast[:12]
-	}
-	// No poster from Wikidata: P18 is "an image of the subject" (often a
-	// graffiti shot, a logo, or a double-escaped Special:FilePath URL), not
-	// a reliable movie poster. Renderers fall back to the deterministic
-	// metahub URL derived from the IMDb id instead.
-	return m, nil
-}
+// ---- TMDB metadata source ----
 
-// sparqlQuery runs a GET against the Wikidata SPARQL endpoint and decodes the
-// result bindings. Used by the metadata and series-creator lookups.
-func sparqlQuery(ctx context.Context, u string) ([]map[string]struct {
-	Type  string `json:"type"`
-	Value string `json:"value"`
-}, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
-	if err != nil {
-		return nil, err
+const (
+	tmdbPosterBase = "https://image.tmdb.org/t/p/w500"
+	tmdbBackBase   = "https://image.tmdb.org/t/p/original"
+)
+
+// tmdbGet runs a GET against the TMDB API for a path like "/movie/{id}" and
+// returns the raw JSON body. It errors when no key is set so callers treat a
+// missing key as "TMDB disabled", and it returns the HTTP error on failure.
+func tmdbGet(ctx context.Context, path string) ([]byte, error) {
+	if tmdbKey() == "" {
+		return nil, errors.New("tmdb: no api key")
 	}
-	req.Header.Set("Accept", "application/sparql-results+json")
-	req.Header.Set("User-Agent", userAgent)
-	client := &http.Client{Timeout: 20 * time.Second}
-	resp, err := client.Do(req)
+	u := tmdbAPI + path
+	resp, err := doWithRetry(ctx, newClient(15*time.Second), RetryConfig{Min: time.Second}, func() (*http.Request, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+		if err != nil {
+			return nil, err
+		}
+		q := req.URL.Query()
+		q.Set("api_key", tmdbKey())
+		req.URL.RawQuery = q.Encode()
+		return req, nil
+	})
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("wikidata: HTTP %d", resp.StatusCode)
+		return nil, fmt.Errorf("tmdb %s: HTTP %d", path, resp.StatusCode)
 	}
-	var out struct {
-		Results struct {
-			Bindings []map[string]struct {
-				Type  string `json:"type"`
-				Value string `json:"value"`
-			} `json:"bindings"`
-		} `json:"results"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		return nil, err
-	}
-	return out.Results.Bindings, nil
+	return io.ReadAll(resp.Body)
 }
 
-// fetchWikidataCreator looks up the creators of a series by IMDb ID via
-// Wikidata. Series have no single director, so we use the creator properties
-// P170 (creator) and P50 (author) — not P57 (director), which lists per-episode
-// directors for a series. TVmaze's created_by is empty for most shows, so
-// Wikidata is the reliable source. Movies are never called here: they carry
-// Director (Cinemeta) instead.
-func fetchWikidataCreator(ctx context.Context, imdbID string) ([]string, error) {
-	q := `SELECT ?item (GROUP_CONCAT(DISTINCT ?creatorLabel; SEPARATOR="|") AS ?creators)
-WHERE {
-  ?item wdt:P345 "` + imdbID + `" .
-  { ?item wdt:P170 ?creator . } UNION { ?item wdt:P50 ?creator . }
-  ?creator rdfs:label ?creatorLabel . FILTER(LANG(?creatorLabel) = "en")
+// tmdbFind looks up a title by IMDb ID via /find (external_source=imdb_id). The
+// endpoint returns up to one movie and one TV result, never both; tv_results
+// wins for a series, movie_results otherwise. It returns the TMDB id and kind
+// plus the basics shared by both result shapes.
+func tmdbFind(ctx context.Context, imdbID string) (tmdbFindResult, error) {
+	var out struct {
+		MovieResults []struct {
+			ID           int64   `json:"id"`
+			Title        string  `json:"title"`
+			Overview     string  `json:"overview"`
+			PosterPath   string  `json:"poster_path"`
+			BackdropPath string  `json:"backdrop_path"`
+			ReleaseDate  string  `json:"release_date"`
+			VoteAverage  float64 `json:"vote_average"`
+		} `json:"movie_results"`
+		TVResults []struct {
+			ID           int64   `json:"id"`
+			Name         string  `json:"name"`
+			Overview     string  `json:"overview"`
+			PosterPath   string  `json:"poster_path"`
+			BackdropPath string  `json:"backdrop_path"`
+			FirstAirDate string  `json:"first_air_date"`
+			VoteAverage  float64 `json:"vote_average"`
+		} `json:"tv_results"`
+	}
+	b, err := tmdbGet(ctx, "/find/"+url.PathEscape(imdbID))
+	if err != nil {
+		return tmdbFindResult{}, err
+	}
+	if err := json.Unmarshal(b, &out); err != nil {
+		return tmdbFindResult{}, err
+	}
+	if len(out.TVResults) > 0 {
+		t := out.TVResults[0]
+		return tmdbFindResult{Kind: "series", ID: t.ID, Name: t.Name,
+			Overview: t.Overview, PosterPath: t.PosterPath, BackdropPath: t.BackdropPath,
+			ReleaseInfo: t.FirstAirDate}, nil
+	}
+	if len(out.MovieResults) > 0 {
+		m := out.MovieResults[0]
+		return tmdbFindResult{Kind: "movie", ID: m.ID, Name: m.Title,
+			Overview: m.Overview, PosterPath: m.PosterPath, BackdropPath: m.BackdropPath,
+			ReleaseInfo: m.ReleaseDate}, nil
+	}
+	return tmdbFindResult{}, errors.New("tmdb: no result for " + imdbID)
 }
-GROUP BY ?item
-LIMIT 1`
-	u := fmt.Sprintf("%s/sparql?query=%s&format=json", wikidataQueryAPI, url.QueryEscape(q))
-	rows, err := sparqlQuery(ctx, u)
+
+// tmdbFindResult is the shared output of tmdbFind: the TMDB id, its kind, and
+// the basics that don't need a follow-up details call.
+type tmdbFindResult struct {
+	Kind         string // "movie" or "series"
+	ID           int64
+	Name         string
+	Overview     string
+	PosterPath   string
+	BackdropPath string
+	ReleaseInfo  string
+}
+
+// tmdbDetails fetches /movie/{id} or /tv/{id} for the fields absent from the
+// find result: genre names and runtime (movie) or created_by (series).
+func tmdbDetails(ctx context.Context, f tmdbFindResult) (tmdbDetailsResult, error) {
+	var r tmdbDetailsResult
+	path := "/movie/" + strconv.FormatInt(f.ID, 10)
+	if f.Kind == "series" {
+		path = "/tv/" + strconv.FormatInt(f.ID, 10)
+	}
+	b, err := tmdbGet(ctx, path)
+	if err != nil {
+		return r, err
+	}
+	// Split decoding so each kind only demands its own fields.
+	if f.Kind == "series" {
+		var tv struct {
+			FirstAirDate string `json:"first_air_date"`
+			LastAirDate  string `json:"last_air_date"`
+			Genres       []struct {
+				Name string `json:"name"`
+			} `json:"genres"`
+			EpisodeRuntime []int `json:"episode_run_time"`
+			CreatedBy      []struct {
+				Name string `json:"name"`
+			} `json:"created_by"`
+		}
+		if err := json.Unmarshal(b, &tv); err != nil {
+			return r, err
+		}
+		r.Genres = genreNames(tv.Genres)
+		for _, c := range tv.CreatedBy {
+			if c.Name != "" {
+				r.CreatedBy = append(r.CreatedBy, c.Name)
+			}
+		}
+		if len(tv.EpisodeRuntime) > 0 {
+			r.RuntimeMin = tv.EpisodeRuntime[0]
+		}
+		if tv.FirstAirDate != "" && tv.LastAirDate != "" {
+			r.ReleaseInfo = yearOf(tv.FirstAirDate) + "-" + yearOf(tv.LastAirDate)
+		} else if tv.FirstAirDate != "" {
+			r.ReleaseInfo = yearOf(tv.FirstAirDate)
+		}
+		return r, nil
+	}
+	var movie struct {
+		Runtime     int    `json:"runtime"`
+		ReleaseDate string `json:"release_date"`
+		Genres      []struct {
+			Name string `json:"name"`
+		} `json:"genres"`
+	}
+	if err := json.Unmarshal(b, &movie); err != nil {
+		return r, err
+	}
+	r.Genres = genreNames(movie.Genres)
+	r.RuntimeMin = movie.Runtime
+	r.ReleaseInfo = yearOf(movie.ReleaseDate)
+	return r, nil
+}
+
+type tmdbDetailsResult struct {
+	Genres      []string
+	RuntimeMin  int
+	CreatedBy   []string
+	ReleaseInfo string
+}
+
+// tmdbTrailer returns the first trailer in /{movie|tv}/{id}/videos that is a
+// YouTube "Trailer" (clips/featurettes sort first, so they must be filtered).
+func tmdbTrailer(ctx context.Context, f tmdbFindResult) (string, error) {
+	media := "movie"
+	if f.Kind == "series" {
+		media = "tv"
+	}
+	b, err := tmdbGet(ctx, "/"+media+"/"+strconv.FormatInt(f.ID, 10)+"/videos")
+	if err != nil {
+		return "", err
+	}
+	var out struct {
+		Results []struct {
+			Key  string `json:"key"`
+			Site string `json:"site"`
+			Type string `json:"type"`
+		} `json:"results"`
+	}
+	if err := json.Unmarshal(b, &out); err != nil {
+		return "", err
+	}
+	for _, v := range out.Results {
+		if v.Type == "Trailer" && v.Site == "YouTube" && v.Key != "" {
+			return "https://www.youtube.com/watch?v=" + v.Key, nil
+		}
+	}
+	return "", errors.New("tmdb: no trailer")
+}
+
+// tmdbCredits returns the cast names plus, for movies, the director crew
+// role. Series crew has no reliable director, so Director is only set for
+// movies.
+func tmdbCredits(ctx context.Context, f tmdbFindResult) (cast []string, director []string, err error) {
+	media := "movie"
+	if f.Kind == "series" {
+		media = "tv"
+	}
+	b, err := tmdbGet(ctx, "/"+media+"/"+strconv.FormatInt(f.ID, 10)+"/credits")
+	if err != nil {
+		return nil, nil, err
+	}
+	var out struct {
+		Cast []struct {
+			Name string `json:"name"`
+		} `json:"cast"`
+		Crew []struct {
+			Name string `json:"name"`
+			Job  string `json:"job"`
+		} `json:"crew"`
+	}
+	if err := json.Unmarshal(b, &out); err != nil {
+		return nil, nil, err
+	}
+	for _, c := range out.Cast {
+		if c.Name != "" {
+			cast = append(cast, c.Name)
+		}
+	}
+	if f.Kind == "movie" {
+		for _, c := range out.Crew {
+			if c.Job == "Director" && c.Name != "" {
+				director = append(director, c.Name)
+			}
+		}
+	}
+	return cast, director, nil
+}
+
+func genreNames(genres []struct {
+	Name string `json:"name"`
+}) []string {
+	var out []string
+	for _, g := range genres {
+		if g.Name != "" {
+			out = append(out, g.Name)
+		}
+	}
+	return out
+}
+
+// tmdbReleaseInfo folds a find-level release/air date into "yyyy" (or
+// "yyyy-yyyy" when details provided both bounds).
+func (f tmdbFindResult) tmdbReleaseInfo(details tmdbDetailsResult) string {
+	if details.ReleaseInfo != "" {
+		return details.ReleaseInfo
+	}
+	return yearOf(f.ReleaseInfo)
+}
+
+// fetchTMDB assembles a full CinMeta from TMDB (find + details + videos +
+// credits). It is the last-resort fallback when Cinemeta and TVmaze both
+// fail, so it packs in the rich fields. Returns an error when the key is
+// empty (treated by the chain as "no source", not a crash).
+func fetchTMDB(ctx context.Context, mtype, imdbID string) (CinMeta, error) {
+	f, err := tmdbFind(ctx, imdbID)
+	if err != nil {
+		return CinMeta{}, err
+	}
+	m := CinMeta{
+		ID:          imdbID,
+		Type:        mtype,
+		Name:        f.Name,
+		Description: f.Overview,
+		Poster:      f.PosterPath,
+		Background:  f.BackdropPath,
+	}
+	if m.Name == "" {
+		return CinMeta{}, errors.New("tmdb: empty result for " + imdbID)
+	}
+	if f.PosterPath != "" {
+		m.Poster = tmdbPosterBase + f.PosterPath
+	}
+	if f.BackdropPath != "" {
+		m.Background = tmdbBackBase + f.BackdropPath
+	}
+	details, err := tmdbDetails(ctx, f)
+	if err == nil {
+		m.Genres = details.Genres
+		m.ReleaseInfo = f.tmdbReleaseInfo(details)
+		if f.Kind == "movie" && details.RuntimeMin > 0 {
+			m.Runtime = formatTMDBRuntime(details.RuntimeMin)
+		}
+		if len(details.CreatedBy) > 0 {
+			m.Creator = details.CreatedBy
+		}
+	}
+	if trailer, terr := tmdbTrailer(ctx, f); terr == nil {
+		m.TrailerURL = trailer
+	}
+	if cast, director, cerr := tmdbCredits(ctx, f); cerr == nil {
+		m.Cast = cast
+		if len(m.Cast) > 12 {
+			m.Cast = m.Cast[:12]
+		}
+		if f.Kind == "movie" && len(director) > 0 {
+			m.Director = director
+		}
+	}
+	return m, nil
+}
+
+// fetchTMDBCreator looks up a series' creators via TMDB's /tv/{id} created_by,
+// the reliable creator source (TV credits have no Creator job). Movies are
+// never called here.
+func fetchTMDBCreator(ctx context.Context, imdbID string) ([]string, error) {
+	f, err := tmdbFind(ctx, imdbID)
 	if err != nil {
 		return nil, err
 	}
-	if len(rows) == 0 {
-		return nil, errors.New("wikidata: no creator for " + imdbID)
+	if f.Kind != "series" {
+		return nil, errors.New("tmdb: not a series")
 	}
-	return splitPipe(rows[0]["creators"].Value), nil
+	d, err := tmdbDetails(ctx, f)
+	if err != nil {
+		return nil, err
+	}
+	if len(d.CreatedBy) == 0 {
+		return nil, errors.New("tmdb: no creators")
+	}
+	return d.CreatedBy, nil
+}
+
+// enrichTMDB fills the TMDB-backed fields Cinemeta/TVmaze left empty: the
+// trailer (/videos) and, for movies, the director (credits). Best effort —
+// any failure leaves m unchanged so the detail view keeps the primary data.
+func enrichTMDB(ctx context.Context, imdbID string, m *CinMeta) {
+	f, err := tmdbFind(ctx, imdbID)
+	if err != nil {
+		return
+	}
+	if m.TrailerURL == "" {
+		if trailer, terr := tmdbTrailer(ctx, f); terr == nil {
+			m.TrailerURL = trailer
+		}
+	}
+	if f.Kind == "movie" && len(m.Director) == 0 {
+		if _, director, cerr := tmdbCredits(ctx, f); cerr == nil && len(director) > 0 {
+			m.Director = director
+		}
+	}
+}
+
+// formatTMDBRuntime renders a TMDB runtime in minutes as "Xh YYm".
+func formatTMDBRuntime(minutes int) string {
+	if minutes <= 0 {
+		return ""
+	}
+	return fmt.Sprintf("%dh %02dm", minutes/60, minutes%60)
 }
 
 var tagRe = regexp.MustCompile(`<[^>]*>`)
@@ -532,13 +897,6 @@ func stripHTML(s string) string {
 	s = tagRe.ReplaceAllString(s, " ")
 	s = html.UnescapeString(s)
 	return strings.TrimSpace(strings.Join(strings.Fields(s), " "))
-}
-
-func base(p string) string {
-	if i := strings.LastIndex(p, "/"); i >= 0 {
-		return p[i+1:]
-	}
-	return p
 }
 
 // metahubPoster returns the deterministic Cinemeta poster URL for an IMDb id
@@ -597,29 +955,6 @@ func seriesReleaseInfo(ri string) string {
 	return ri
 }
 
-// formatRuntime converts a Wikidata P2047 duration to "Xh YYm". The property
-// allows a wide range of units (second/minute/hour/day/week/month/year/...,
-// see the property's allowed-units constraint), so the unit QID returned by
-// the SPARQL query is used; unknown units yield no runtime.
-func formatRuntime(value, unit string) string {
-	n, err := strconv.ParseFloat(value, 64)
-	if err != nil || n <= 0 {
-		return ""
-	}
-	var min float64
-	switch base(unit) {
-	case "Q11574": // second
-		min = n / 60
-	case "Q7727": // minute
-		min = n
-	case "Q25235": // hour
-		min = n * 60
-	default:
-		return ""
-	}
-	return fmt.Sprintf("%dh %02dm", int(min)/60, int(min)%60)
-}
-
 // flattenCinemetaCast normalizes Cinemeta's cast field, which is either an
 // array of plain names or an array of {name} objects, into a name list.
 func flattenCinemetaCast(raw json.RawMessage) []string {
@@ -650,14 +985,4 @@ func flattenCinemetaCast(raw json.RawMessage) []string {
 		}
 	}
 	return names
-}
-
-func splitPipe(s string) []string {
-	var out []string
-	for _, p := range strings.Split(s, "|") {
-		if p = strings.TrimSpace(p); p != "" {
-			out = append(out, p)
-		}
-	}
-	return out
 }
