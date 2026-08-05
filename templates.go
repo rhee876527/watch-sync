@@ -17,7 +17,7 @@ const fragTemplates = `
   <div class="row" style="margin-bottom:.4rem">
     <strong>{{.Service}}</strong>
     <span class="badge {{if .OK}}ok{{else}}err{{end}}">{{if .OK}}● ok{{else}}✗ {{.Msg}}{{end}}</span>
-    <span class="muted">auto-push {{if .Push}}on{{else}}off{{end}}</span>
+    {{if .HasPush}}<span class="muted">auto-push {{if .Push}}on{{else}}off{{end}}</span>{{end}}
   </div>
   {{else}}
   <p class="hint">No services configured. Configure Jellyfin and/or Stremio in Settings.</p>
@@ -155,13 +155,42 @@ const fragTemplates = `
 {{end}}
 
 {{define "actions"}}
+<div class="card">
+  <h2>Sync</h2>
+  <p class="hint">Pulls the latest state from configured services, then auto-pushes changes to each enabled target. Auto-sync only propagates future scrobbles.</p>
+  {{if .AnyService}}
+  <div class="row">
+    <button class="primary" data-on:click="@post('/actions/sync')" data-indicator:syncBusy>Sync now</button>
+    <button data-on:click="@post('/actions/dry-run')" data-indicator:syncBusy>Dry run</button>
+    <span id="sync-spinner" class="spinner" data-show="$syncBusy"></span>
+  </div>
+  {{else}}
+  <p class="hint">No services configured yet. Connect Jellyfin and/or Stremio in <a href="#" data-on:click="$tab = 'settings'">Settings</a> to start syncing.</p>
+  {{end}}
+  {{if .Missing}}<p class="hint missing">{{.Missing}}</p>{{end}}
+</div>
+
+<div class="card">
+  <h2>Auto-push</h2>
+  <p class="hint">When a sync run happens, changes are pushed to each enabled target. Toggle each service's auto-push below.</p>
+  <div class="row">
+    {{if .JFConfigured}}
+    <button data-on:click__viewtransition="$target = 'jellyfin'; @post('/actions/toggle-push')" data-indicator:pushBusy>Jellyfin auto-push: {{if .JFPush}}on{{else}}off{{end}}</button>
+    {{end}}
+    {{if .STConfigured}}
+    <button data-on:click__viewtransition="$target = 'stremio'; @post('/actions/toggle-push')" data-indicator:pushBusy>Stremio auto-push: {{if .STPush}}on{{else}}off{{end}}</button>
+    {{end}}
+    {{if not .AnyService}}<p class="hint">No services configured to push to.</p>{{end}}
+  </div>
+</div>
+
 {{if .BothConfigured}}
 <div class="card">
   <h2>Manual push</h2>
   <p class="hint">Force pushes source state regardless of timestamps. Mirror is destructive — it makes the target fully match the library, including unwatching.</p>
   <div class="row">
-    <button data-on:click="$direction = 'jellyfin->stremio'; $mode = 'force_monotonic'; @post('/actions/push')" data-indicator:busy>Jellyfin → Stremio · watched/progress</button>
-    <button data-on:click="$direction = 'stremio->jellyfin'; $mode = 'force_monotonic'; @post('/actions/push')" data-indicator:busy>Stremio → Jellyfin · watched/progress</button>
+    <button data-on:click="$direction = 'jellyfin->stremio'; $mode = 'force_monotonic'; @post('/actions/push')" data-indicator:pushBusy>Jellyfin → Stremio · watched/progress</button>
+    <button data-on:click="$direction = 'stremio->jellyfin'; $mode = 'force_monotonic'; @post('/actions/push')" data-indicator:pushBusy>Stremio → Jellyfin · watched/progress</button>
   </div>
   <div class="row" style="margin-top:.5rem">
     <button class="danger" data-on:click="$showMirror = !$showMirror">Mirror (destructive)…</button>
@@ -170,19 +199,23 @@ const fragTemplates = `
     <div class="warn-box">Mirror overwrites the target to fully match the library, <strong>including unwatching</strong> items. Type <code>OVERWRITE</code> to confirm.</div>
     <div class="row" style="margin-top:.5rem">
       <input type="text" data-bind="confirmed" placeholder="type OVERWRITE">
-      <button class="danger" data-on:click="$direction = 'jellyfin->stremio'; $mode = 'mirror'; @post('/actions/push')" data-indicator:busy>Mirror Jellyfin → Stremio</button>
-      <button class="danger" data-on:click="$direction = 'stremio->jellyfin'; $mode = 'mirror'; @post('/actions/push')" data-indicator:busy>Mirror Stremio → Jellyfin</button>
+      <button class="danger" data-on:click="$direction = 'jellyfin->stremio'; $mode = 'mirror'; @post('/actions/push')" data-indicator:pushBusy>Mirror Jellyfin → Stremio</button>
+      <button class="danger" data-on:click="$direction = 'stremio->jellyfin'; $mode = 'mirror'; @post('/actions/push')" data-indicator:pushBusy>Mirror Stremio → Jellyfin</button>
     </div>
   </div>
-  <span id="push-spinner" class="spinner" data-show="$busy"></span>
+</div>
+{{else if .AnyService}}
+<div class="card">
+  <h2>Manual push</h2>
+  <p class="hint">Configure both Jellyfin and Stremio to push between them.</p>
 </div>
 {{end}}
 
 <div class="card">
   <h2>Trakt</h2>
   <p class="hint">One-shot read-only import of watched history into the library view.</p>
-  <button data-on:click="@post('/actions/import-trakt')" data-indicator:busy>Import Trakt history</button>
-  <span id="trakt-spinner" class="spinner" data-show="$busy"></span>
+  <button data-on:click="@post('/actions/import-trakt')" data-indicator:traktBusy>Import Trakt history</button>
+  <span id="trakt-spinner" class="spinner" data-show="$traktBusy"></span>
 </div>
 {{end}}
 
@@ -236,8 +269,8 @@ const fragTemplates = `
   </div>
 
   <div class="row">
-    <button class="primary" type="submit" data-indicator:busy>Save settings</button>
-    <span id="settings-spinner" class="spinner" data-show="$busy"></span>
+    <button class="primary" type="submit" data-indicator:settingsBusy>Save settings</button>
+    <span id="settings-spinner" class="spinner" data-show="$settingsBusy"></span>
     {{if .Msg}}<span class="badge {{if .OK}}ok{{else}}err{{end}}">{{.Msg}}</span>{{end}}
   </div>
 </form>

@@ -25,6 +25,10 @@ var staticEmbed embed.FS
 // backfill (~3 requests/s), conservative against the public sources' limits.
 const metadataPace = 300 * time.Millisecond
 
+// defaultInterval is the auto-sync cadence (seconds) when no interval is set,
+// and the value used when auto-sync is toggled back on.
+const defaultInterval = 300 // 5 min
+
 // staticFS is rooted at the embedded static/ dir, so asset paths like
 // /app.css resolve directly (the shell references root-relative paths).
 var staticFS = mustSub(staticEmbed, "static")
@@ -157,6 +161,7 @@ func runServe(dbPath, addr string, dev bool) {
 	mux.HandleFunc("POST /actions/sync", sv.runSync)
 	mux.HandleFunc("POST /actions/dry-run", sv.runDryRun)
 	mux.HandleFunc("POST /actions/push", sv.runPush)
+	mux.HandleFunc("POST /actions/toggle-push", sv.togglePush)
 	mux.HandleFunc("POST /actions/import-trakt", sv.runTraktImport)
 	mux.HandleFunc("POST /settings/save", sv.saveSettings)
 
@@ -213,6 +218,10 @@ type healthStatus struct {
 	OK      bool
 	Msg     string
 	Push    bool
+	// HasPush gates the auto-push badge: only push-capable services (Jellyfin,
+	// Stremio) render it. Metadata-only and read-only sources (TMDB, Trakt)
+	// show status without an auto-push label.
+	HasPush bool
 }
 
 func (s *Server) health() []healthStatus {
@@ -225,7 +234,7 @@ func (s *Server) health() []healthStatus {
 		if !ok {
 			continue
 		}
-		hs := healthStatus{Service: name, Push: pushEnabled(settings, name)}
+		hs := healthStatus{Service: name, Push: pushEnabled(settings, name), HasPush: true}
 		if h, ok := c.(interface{ Health(context.Context) error }); ok {
 			if err := h.Health(ctx); err != nil {
 				hs.OK, hs.Msg = false, err.Error()
@@ -236,6 +245,11 @@ func (s *Server) health() []healthStatus {
 			hs.OK, hs.Msg = true, "configured"
 		}
 		out = append(out, hs)
+	}
+	// Trakt is a read-only import source (PRD §6.3): never a push target, so it
+	// gets no auto-push status — just a configured marker when wired up.
+	if _, ok := s.eng.Client("trakt"); ok {
+		out = append(out, healthStatus{Service: "trakt", OK: true, Msg: "configured (read-only)"})
 	}
 	// TMDB isn't a push service; it's a metadata fallback, surfaced here so the
 	// settings view confirms the key is wired.
@@ -602,18 +616,63 @@ func (s *Server) partialLive(w http.ResponseWriter, r *http.Request) {
 
 type actionsData struct {
 	BothConfigured bool
+	AnyService     bool
+	JFConfigured   bool
+	STConfigured   bool
+	JFPush         bool
+	STPush         bool
+	Missing        string
+}
+
+// actionsData reflects which services are configured so the actions view can
+// guide the operator: sync/dry-run are usable as long as any push-capable
+// service is set up, and a hint points at what still needs configuring.
+func (s *Server) actionsData() actionsData {
+	_, jf := s.eng.Client("jellyfin")
+	_, st := s.eng.Client("stremio")
+	settings, _ := s.store.AllSettings()
+	d := actionsData{
+		BothConfigured: jf && st,
+		AnyService:     jf || st,
+		JFConfigured:   jf,
+		STConfigured:   st,
+		JFPush:         pushEnabled(settings, "jellyfin"),
+		STPush:         pushEnabled(settings, "stremio"),
+	}
+	switch {
+	case jf && !st:
+		d.Missing = "Stremio not configured — add it in Settings to pull its library."
+	case st && !jf:
+		d.Missing = "Jellyfin not configured — add it in Settings to pull its library."
+	}
+	return d
+}
+
+// actionsFrag renders the actions controls plus, when a result is supplied,
+// the run's log card appended below. Re-rendering the controls alongside the
+// result (rather than overwriting them) keeps the buttons usable after a run.
+func (s *Server) actionsFrag(res *RunResult) (string, error) {
+	frag, err := s.render("actions", s.actionsData())
+	if err != nil {
+		return "", err
+	}
+	if res == nil {
+		return frag, nil
+	}
+	logFrag, err := s.render("actionsLog", res)
+	if err != nil {
+		return "", err
+	}
+	return frag + logFrag, nil
 }
 
 func (s *Server) partialActions(w http.ResponseWriter, r *http.Request) {
-	fragID := "actions"
-	_, jf := s.eng.Client("jellyfin")
-	_, st := s.eng.Client("stremio")
-	frag, err := s.render("actions", actionsData{BothConfigured: jf && st})
+	frag, err := s.actionsFrag(nil)
 	if err != nil {
 		http.Error(w, err.Error(), 500)
 		return
 	}
-	s.patch(w, r, fragID, frag)
+	s.patch(w, r, "actions", frag)
 }
 
 func (s *Server) runSync(w http.ResponseWriter, r *http.Request) {
@@ -623,18 +682,50 @@ func (s *Server) runDryRun(w http.ResponseWriter, r *http.Request) {
 	s.streamRun(w, r, true)
 }
 
+// togglePush flips the auto-push setting (jellyfin.push / stremio.push) for a
+// target service, then re-renders the actions view so the card reflects the
+// new state.
+func (s *Server) togglePush(w http.ResponseWriter, r *http.Request) {
+	var sig struct {
+		Target string `json:"target"`
+	}
+	_ = datastar.ReadSignals(r, &sig)
+	key := sig.Target + ".push"
+	if sig.Target != "jellyfin" && sig.Target != "stremio" {
+		http.Error(w, "bad target", 400)
+		return
+	}
+	cur := true // default on (frontend.md)
+	if v, ok, _ := s.store.GetSetting(key); ok {
+		_ = json.Unmarshal(v, &cur)
+	}
+	if err := s.store.SetSetting(key, !cur); err != nil {
+		http.Error(w, err.Error(), 500)
+		return
+	}
+	sse := datastar.NewSSE(w, r)
+	if frag, err := s.actionsFrag(nil); err == nil {
+		_ = sse.PatchElements(frag, datastar.WithModeInner(), datastar.WithSelector("#actions"))
+		_ = sse.PatchElements(s.dashboardFrag(), datastar.WithModeInner(), datastar.WithSelector("#dashboard"))
+	} else {
+		http.Error(w, err.Error(), 500)
+	}
+}
+
 func (s *Server) streamRun(w http.ResponseWriter, r *http.Request, dry bool) {
 	sse := datastar.NewSSE(w, r)
-	_ = sse.PatchSignals(mustJSON(map[string]any{"busy": true}))
+	_ = sse.PatchSignals(mustJSON(map[string]any{"syncBusy": true}))
 	s.runMu.Lock()
 	res := s.eng.Run(r.Context(), dry)
 	s.runMu.Unlock()
 	_ = s.persistRun(res)
 	// Hydrate metadata for any rows the pull added/updated.
 	s.prewarmLibrary()
-	_ = sse.PatchElements(renderLogs(s, res), datastar.WithModeInner(), datastar.WithSelector("#actions"))
+	if frag, err := s.actionsFrag(res); err == nil {
+		_ = sse.PatchElements(frag, datastar.WithModeInner(), datastar.WithSelector("#actions"))
+	}
 	_ = sse.PatchElements(s.dashboardFrag(), datastar.WithModeInner(), datastar.WithSelector("#dashboard"))
-	_ = sse.PatchSignals(mustJSON(map[string]any{"busy": false, "toast": toastMsg(dry, res)}))
+	_ = sse.PatchSignals(mustJSON(map[string]any{"syncBusy": false, "toast": toastMsg(dry, res)}))
 }
 
 func toastMsg(dry bool, res *RunResult) string {
@@ -685,7 +776,10 @@ func (s *Server) runPush(w http.ResponseWriter, r *http.Request) {
 	kind := "force_monotonic"
 	if sig.Mode == "mirror" {
 		if sig.Confirmed != "OVERWRITE" {
-			s.patch(w, r, "actions", `<div class="warn-box">Mirror requires typing OVERWRITE to confirm.</div>`)
+			if frag, err := s.actionsFrag(nil); err == nil {
+				frag += `<div class="warn-box">Mirror requires typing OVERWRITE to confirm.</div>`
+				s.patch(w, r, "actions", frag)
+			}
 			return
 		}
 		kind = "mirror"
@@ -697,7 +791,9 @@ func (s *Server) runPush(w http.ResponseWriter, r *http.Request) {
 	s.eng.pushTarget(r.Context(), tgt, kind, false, res)
 	s.runMu.Unlock()
 	_ = s.persistRun(res)
-	_ = sse.PatchElements(renderLogs(s, res), datastar.WithModeInner(), datastar.WithSelector("#actions"))
+	if frag, err := s.actionsFrag(res); err == nil {
+		_ = sse.PatchElements(frag, datastar.WithModeInner(), datastar.WithSelector("#actions"))
+	}
 	_ = sse.PatchElements(s.dashboardFrag(), datastar.WithModeInner(), datastar.WithSelector("#dashboard"))
 	_ = sse.PatchSignals(mustJSON(map[string]any{"toast": toastMsg(false, res)}))
 }
@@ -917,14 +1013,6 @@ func (s *Server) dashboardFrag() string {
 	return out
 }
 
-func renderLogs(s *Server, res *RunResult) string {
-	out, err := s.render("actionsLog", res)
-	if err != nil {
-		return ""
-	}
-	return out
-}
-
 func mustSettings(st *Store) map[string]json.RawMessage {
 	s, _ := st.AllSettings()
 	return s
@@ -947,7 +1035,7 @@ func mustJSON(v any) []byte {
 func settingsValues(settings map[string]json.RawMessage) map[string]any {
 	out := map[string]any{
 		"jellyfin.push": true, "stremio.push": true, "sync_progress": true,
-		"interval": 0, "theme": "system", "tmdb.api_key": "",
+		"interval": defaultInterval, "theme": "system", "tmdb.api_key": "",
 	}
 	for k, v := range settings {
 		if strings.HasPrefix(k, "_") {
