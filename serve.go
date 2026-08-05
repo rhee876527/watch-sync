@@ -311,7 +311,7 @@ func (s *Server) counts() map[string]int {
 // ---- items ----
 
 type itemsData struct {
-	Rows   []LibraryRow
+	Rows   []displayRow
 	Status string
 	Type   string
 	Query  string
@@ -322,6 +322,12 @@ type detailData struct {
 	Meta    CinMeta
 	Key     string
 	HasMeta bool
+	// IsGroup marks a series-level modal (all episodes of a provider id
+	// collapsed): the S/E kicker is dropped and the watched line reports the
+	// group aggregate instead of a single episode.
+	IsGroup      bool
+	GroupCount   int
+	GroupWatched int
 }
 
 // autoSyncLoop runs eng.Run every `interval` seconds when the setting is > 0
@@ -437,22 +443,27 @@ func (s *Server) partialItems(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), 500)
 		return
 	}
+	// Collapse episodes into series rows only in the unfiltered default view;
+	// any active filter shows the raw per-episode rows so it stays exact.
+	display := collapseEpisodes(rows, sig.Status == "" && sig.Type == "" && sig.Query == "")
 	// Enrich rows with cached Cinemeta metadata (no live fetches here — the
 	// cache is primed by the detail view and, in demo mode, at startup).
-	for i := range rows {
-		key := itemMetaKey(rows[i].Item)
+	// Group members share one provider-id meta key, so the representative row
+	// covers the whole group.
+	for i := range display {
+		key := itemMetaKey(display[i].Row.Item)
 		if m, _, ok, _ := s.store.GetMeta(key); ok {
-			rows[i].Year = m.ReleaseInfo
-			rows[i].Genres = strings.Join(m.Genres, " · ")
-			rows[i].Rating = m.ImdbRating
+			display[i].Row.Year = m.ReleaseInfo
+			display[i].Row.Genres = strings.Join(m.Genres, " · ")
+			display[i].Row.Rating = m.ImdbRating
 		}
 		// Prefer the shorter-TTL rating cache when present; the static
 		// blob's embedded rating is only a fallback.
 		if rb, _, ok, _ := s.store.GetCache(string(KindRating), key); ok {
-			rows[i].Rating = string(rb)
+			display[i].Row.Rating = string(rb)
 		}
 	}
-	frag, err := s.render("items", itemsData{Rows: rows, Status: sig.Status, Type: sig.Type, Query: sig.Query})
+	frag, err := s.render("items", itemsData{Rows: display, Status: sig.Status, Type: sig.Type, Query: sig.Query})
 	if err != nil {
 		http.Error(w, err.Error(), 500)
 		return
@@ -460,26 +471,90 @@ func (s *Server) partialItems(w http.ResponseWriter, r *http.Request) {
 	s.patch(w, r, "items-body", frag)
 }
 
+// detailDataFor resolves the library row behind a detail/live request: either
+// a single item by item_key, or a whole series by provider (the collapsed
+// group modal). The group path folds the episodes' presence and watch state
+// into one representative row; the metadata requests stay per provider id, so
+// the shared series cache entry is used unchanged.
+func (s *Server) detailDataFor(r *http.Request) (detailData, bool, error) {
+	key := r.URL.Query().Get("key")
+	provider := r.URL.Query().Get("provider")
+	d := detailData{Key: key}
+	if provider != "" {
+		rows, err := s.store.LibraryRowsByProvider(provider)
+		if err != nil {
+			return d, false, err
+		}
+		if len(rows) == 0 {
+			return d, false, nil
+		}
+		d.IsGroup = len(rows) > 1
+		d.GroupCount = len(rows)
+		d.GroupWatched = watchedCount(rows)
+		d.Row = aggregateLibraryRow(rows)
+		return d, true, nil
+	}
+	row, ok, err := s.store.GetLibrary(key)
+	if err != nil {
+		return d, false, err
+	}
+	d.Row = row
+	return d, ok, nil
+}
+
+// aggregateLibraryRow folds a series' episodes into one representative row:
+// any-present per source, watched if any episode is, and the latest activity
+// timestamp across members. Season/Episode and the per-episode ledger fields
+// are cleared so the modal renders as a clean series card.
+func aggregateLibraryRow(rows []LibraryRow) LibraryRow {
+	rep := rows[0]
+	var last time.Time
+	for _, r := range rows {
+		rep.InJellyfin = rep.InJellyfin || r.InJellyfin
+		rep.InStremio = rep.InStremio || r.InStremio
+		rep.OnTrakt = rep.OnTrakt || r.OnTrakt
+		if r.Watched {
+			rep.Watched = true
+		}
+		if r.LastPlayedAt.After(last) {
+			last = r.LastPlayedAt
+		}
+	}
+	rep.WatchedAt, rep.LastPlayedAt = last, last
+	rep.PositionMS = nil
+	rep.Season, rep.Episode = nil, nil
+	rep.LastResolution, rep.LastError = "", ""
+	return rep
+}
+
+func watchedCount(rows []LibraryRow) int {
+	n := 0
+	for _, r := range rows {
+		if r.Watched {
+			n++
+		}
+	}
+	return n
+}
+
 // partialDetail renders the item detail modal (rich Cinemeta metadata).
 func (s *Server) partialDetail(w http.ResponseWriter, r *http.Request) {
-	key := r.URL.Query().Get("key")
-	row, ok, err := s.store.GetLibrary(key)
+	data, found, err := s.detailDataFor(r)
 	if err != nil {
 		http.Error(w, err.Error(), 500)
 		return
 	}
-	if !ok {
+	if !found {
 		http.Error(w, "item not found", 404)
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
-	meta, err := cachedMeta(ctx, s.store, row.Item)
+	meta, err := cachedMeta(ctx, s.store, data.Row.Item)
 	sanitizeMeta(&meta)
-	frag, terr := s.render("detail", detailData{
-		Row: row, Meta: meta, Key: key,
-		HasMeta: err == nil && meta.Name != "",
-	})
+	data.Meta = meta
+	data.HasMeta = err == nil && meta.Name != ""
+	frag, terr := s.render("detail", data)
 	if terr != nil {
 		http.Error(w, terr.Error(), 500)
 		return
@@ -493,24 +568,21 @@ func (s *Server) partialDetail(w http.ResponseWriter, r *http.Request) {
 // regions — IMDb rating (24h cache) and sync state (never cached) — are
 // re-patched. The static card markup is left untouched.
 func (s *Server) partialLive(w http.ResponseWriter, r *http.Request) {
-	key := r.URL.Query().Get("key")
-	row, ok, err := s.store.GetLibrary(key)
+	data, found, err := s.detailDataFor(r)
 	if err != nil {
 		http.Error(w, err.Error(), 500)
 		return
 	}
-	if !ok {
+	if !found {
 		http.Error(w, "item not found", 404)
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
-	meta, err := cachedMeta(ctx, s.store, row.Item)
+	meta, err := cachedMeta(ctx, s.store, data.Row.Item)
 	sanitizeMeta(&meta)
-	data := detailData{
-		Row: row, Meta: meta, Key: key,
-		HasMeta: err == nil && meta.Name != "",
-	}
+	data.Meta = meta
+	data.HasMeta = err == nil && meta.Name != ""
 	ratingFrag, terr := s.render("detailRating", data)
 	if terr != nil {
 		http.Error(w, terr.Error(), 500)

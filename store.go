@@ -308,6 +308,19 @@ func (s *Store) GetLibrary(key string) (LibraryRow, bool, error) {
 	return list[0], true, nil
 }
 
+// LibraryRowsByProvider returns every library row sharing a provider id
+// (the series' episodes, ordered season → episode) — the basis for the
+// series-level detail modal of a collapsed group.
+func (s *Store) LibraryRowsByProvider(provider string) ([]LibraryRow, error) {
+	rows, err := s.db.Query(libraryBaseQ+` WHERE li.provider_id = ?
+		ORDER BY li.season, li.episode`, provider)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanLibraryRows(rows)
+}
+
 func scanLibraryRows(rows *sql.Rows) ([]LibraryRow, error) {
 	var out []LibraryRow
 	for rows.Next() {

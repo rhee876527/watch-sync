@@ -173,6 +173,20 @@ tr.clickable:hover td { background: var(--card); }
 .badge.gold { color: var(--warn); border-color: var(--warn); }
 .small { font-size: .75rem; }
 
+/* ---- collapsed series group rows ---- */
+tr.ep-group td:first-child { padding-left: .6rem; }
+tr.ep-group { background: var(--card); }
+tr.ep-group:hover td { background: var(--card); }
+.ep-toggle {
+  display: inline-block; width: 1rem; margin-right: .35rem;
+  color: var(--muted); cursor: pointer; text-align: center;
+  transition: transform .12s ease;
+}
+.ep-toggle.open { transform: rotate(90deg); }
+tr.ep td { padding-top: .3rem; padding-bottom: .3rem; }
+tr.ep .item-title { font-weight: 600; }
+tr.ep .item-title.dim { color: var(--muted); }
+
 /* ---- detail modal ---- */
 .modal-overlay {
   position: fixed; inset: 0; z-index: 50;

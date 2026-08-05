@@ -35,19 +35,63 @@ func TestOptFallback(t *testing.T) {
 
 func TestItemsPosterFallbackAttr(t *testing.T) {
 	// Library poster different from metahub → data-fb carries the metahub URL.
-	frag := renderFrag(t, "items", itemsData{Rows: []LibraryRow{
-		libraryRowFor(Item{ProviderID: "tt0111161", Title: "Shawshank", PosterURL: "https://jellyfin.local/img.jpg"}),
+	frag := renderFrag(t, "items", itemsData{Rows: []displayRow{
+		{Row: libraryRowFor(Item{ProviderID: "tt0111161", Title: "Shawshank", PosterURL: "https://jellyfin.local/img.jpg"})},
 	}})
 	if !strings.Contains(frag, `data-fb="`+metahubPoster("tt0111161")+`"`) {
 		t.Fatalf("expected data-fb fallback, got:\n%s", frag)
 	}
 
 	// Library poster already the metahub URL → no data-fb attribute.
-	frag = renderFrag(t, "items", itemsData{Rows: []LibraryRow{
-		libraryRowFor(Item{ProviderID: "tt0111161", Title: "Shawshank", PosterURL: metahubPoster("tt0111161")}),
+	frag = renderFrag(t, "items", itemsData{Rows: []displayRow{
+		{Row: libraryRowFor(Item{ProviderID: "tt0111161", Title: "Shawshank", PosterURL: metahubPoster("tt0111161")})},
 	}})
 	if strings.Contains(frag, "data-fb=") {
 		t.Fatalf("did not expect data-fb for metahub-only poster, got:\n%s", frag)
+	}
+}
+
+func TestItemsGroupRow(t *testing.T) {
+	rep := libraryRowFor(Item{ProviderID: "tt0903747", Type: Episode, Title: "Breaking Bad", PosterURL: metahubPoster("tt0903747")})
+	ep := libraryRowFor(Item{ProviderID: "tt0903747", Type: Episode, Title: "Breaking Bad", Season: iptr(1), Episode: iptr(2)})
+	ep.InJellyfin = true
+	frag := renderFrag(t, "items", itemsData{Rows: []displayRow{
+		{Row: rep, IsGroup: true, Count: 2, WatchedCount: 1, Seasons: "S1", AnyJellyfin: true, Episodes: []LibraryRow{rep, ep}},
+	}})
+	if !strings.Contains(frag, `<tr class="clickable ep-group"`) {
+		t.Fatalf("expected ep-group row, got:\n%s", frag)
+	}
+	if !strings.Contains(frag, `class="ep-toggle"`) {
+		t.Fatalf("expected expander widget, got:\n%s", frag)
+	}
+	if !strings.Contains(frag, `<span class="badge">2 episodes</span>`) {
+		t.Fatalf("expected episode-count badge, got:\n%s", frag)
+	}
+	if !strings.Contains(frag, `1/2 watched`) {
+		t.Fatalf("expected watched-aggregate badge, got:\n%s", frag)
+	}
+	// The widget toggles the member rows below via the $open signal.
+	if !strings.Contains(frag, `<tr class="clickable ep" data-show="$open['tt0903747']"`) {
+		t.Fatalf("expected member row gated on $open, got:\n%s", frag)
+	}
+	if !strings.Contains(frag, "S1E2") {
+		t.Fatalf("expected member episode S1E2, got:\n%s", frag)
+	}
+	// The group toggle must not also open the detail modal (stopPropagation).
+	if !strings.Contains(frag, `data-on:click__stop="$open['tt0903747'] = !$open['tt0903747']"`) {
+		t.Fatalf("expected stopPropagation on toggle, got:\n%s", frag)
+	}
+}
+
+func TestItemsGroupDetailKicker(t *testing.T) {
+	it := Item{ProviderID: "tt0903747", Type: Episode, Season: iptr(1), Episode: iptr(1), Title: "Breaking Bad"}
+	meta := CinMeta{Type: "series", Name: "Breaking Bad"}
+	frag := renderFrag(t, "detail", detailData{Row: libraryRowFor(it), Meta: meta, HasMeta: true, IsGroup: true, GroupCount: 3, GroupWatched: 2})
+	if strings.Contains(frag, "S1E1") {
+		t.Fatalf("group modal should drop the S/E kicker, got:\n%s", frag)
+	}
+	if !strings.Contains(frag, "Watched: 2/3 episodes") {
+		t.Fatalf("group modal should report aggregate watched, got:\n%s", frag)
 	}
 }
 

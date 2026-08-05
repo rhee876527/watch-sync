@@ -29,7 +29,52 @@ const fragTemplates = `
 
 {{define "items"}}
   {{range .Rows}}
-  <tr class="clickable" data-on:click="$detail = true; if ($detailLoaded !== '{{.Key}}') { $detailLoaded = '{{.Key}}'; $detailLoading = true; @get('/partials/detail?key=' + encodeURIComponent('{{.Key}}')); } else { @get('/partials/live?key=' + encodeURIComponent('{{.Key}}')); }">
+  {{if .IsGroup}}
+  {{$pid := .Row.ProviderID}}
+  <tr class="clickable ep-group" data-on:click="$detail = true; if ($detailLoaded !== 'g:{{$pid}}') { $detailLoaded = 'g:{{$pid}}'; $detailLoading = true; @get('/partials/detail?provider=' + encodeURIComponent('{{$pid}}')); } else { @get('/partials/live?provider=' + encodeURIComponent('{{$pid}}')); }">
+    <td>
+      <span class="ep-toggle" data-on:click__stop="$open['{{$pid}}'] = !$open['{{$pid}}']" data-class:open="$open['{{$pid}}']">▸</span>
+      {{if .Row.PosterURL}}<img class="poster" src="{{.Row.PosterURL}}" {{if $fb := optFallback .Row.PosterURL (metahubPoster .Row.ProviderID)}}data-fb="{{$fb}}"{{end}} loading="lazy" alt="">{{else}}<span class="poster"></span>{{end}}
+    </td>
+    <td>
+      <div class="item-title">{{.Row.Title}}</div>
+      <div class="item-meta">
+        <span class="badge">{{.Count}} episodes</span>
+        {{if .Seasons}}<span class="muted small">{{.Seasons}}</span>{{end}}
+        {{if gt .WatchedCount 0}}<span class="badge ok">{{.WatchedCount}}/{{.Count}} watched</span>{{end}}
+        {{if .Row.Year}}<span class="badge">{{.Row.Year}}</span>{{end}}
+        {{if .Row.Rating}}<span class="badge gold">★ {{.Row.Rating}}</span>{{end}}
+        {{if .Row.Genres}}<span class="muted small">{{.Row.Genres}}</span>{{end}}
+      </div>
+    </td>
+    <td>series</td>
+    <td>{{srcCell .AnyJellyfin}}</td>
+    <td>{{srcCell .AnyStremio}}</td>
+    <td>{{srcCell .AnyTrakt}}</td>
+    <td>{{if gt .FailedCount 0}}<span class="badge err">{{.FailedCount}} failed</span>{{else}}{{if eq .SyncedCount .Count}}<span class="badge ok">synced</span>{{else}}<span class="muted">pending</span>{{end}}{{end}}</td>
+  </tr>
+  {{range .Episodes}}
+  <tr class="clickable ep" data-show="$open['{{$pid}}']" data-on:click="$detail = true; if ($detailLoaded !== '{{.Key}}') { $detailLoaded = '{{.Key}}'; $detailLoading = true; @get('/partials/detail?key=' + encodeURIComponent('{{.Key}}')); } else { @get('/partials/live?key=' + encodeURIComponent('{{.Key}}')); }">
+    <td><span class="poster"></span></td>
+    <td>
+      <div class="item-title{{if not .Watched}} dim{{end}}">{{if .Season}}S{{.Season}}E{{.Episode}}{{end}}</div>
+    </td>
+    <td>episode</td>
+    <td>{{srcCell .InJellyfin}}</td>
+    <td>{{srcCell .InStremio}}</td>
+    <td>{{srcCell .OnTrakt}}</td>
+    <td>{{if .LastError}}<span class="badge err">✗ {{.LastError}}</span>{{else}}{{if .LastResolution}}{{.LastResolution}}{{else}}<span class="muted">pending</span>{{end}}{{end}}</td>
+  </tr>
+  {{end}}
+  {{else}}
+  <tr class="clickable" data-on:click="$detail = true; if ($detailLoaded !== '{{.Row.Key}}') { $detailLoaded = '{{.Row.Key}}'; $detailLoading = true; @get('/partials/detail?key=' + encodeURIComponent('{{.Row.Key}}')); } else { @get('/partials/live?key=' + encodeURIComponent('{{.Row.Key}}')); }">{{template "itemCells" .Row}}</tr>
+  {{end}}
+  {{else}}
+  <tr><td colspan="7" class="hint">No items.</td></tr>
+  {{end}}
+{{end}}
+
+{{define "itemCells"}}
     <td>{{if .PosterURL}}<img class="poster" src="{{.PosterURL}}" {{if $fb := optFallback .PosterURL (metahubPoster .ProviderID)}}data-fb="{{$fb}}"{{end}} loading="lazy" alt="">{{else}}<span class="poster"></span>{{end}}</td>
     <td>
       <div class="item-title">{{.Title}} {{if .Season}}<span class="muted">S{{.Season}}E{{.Episode}}</span>{{end}}</div>
@@ -44,10 +89,6 @@ const fragTemplates = `
     <td>{{srcCell .InStremio}}</td>
     <td>{{srcCell .OnTrakt}}</td>
     <td>{{if .LastError}}<span class="badge err">✗ {{.LastError}}</span>{{else}}{{if .LastResolution}}{{.LastResolution}}{{else}}<span class="muted">pending</span>{{end}}{{end}}</td>
-  </tr>
-  {{else}}
-  <tr><td colspan="7" class="hint">No items.</td></tr>
-  {{end}}
 {{end}}
 
 {{define "detail"}}
@@ -59,7 +100,7 @@ const fragTemplates = `
     {{$psrc := .Meta.Poster}}{{if not $psrc}}{{if .Row.PosterURL}}{{$psrc = .Row.PosterURL}}{{else}}{{$psrc = metahubPoster .Row.ProviderID}}{{end}}{{end}}
     <img class="meta-poster" src="{{$psrc}}" {{if $fb := optFallback $psrc (metahubPoster .Row.ProviderID)}}data-fb="{{$fb}}"{{end}} alt="{{.Row.Title}}">
     <div class="meta-head">
-      <div class="meta-kicker">{{if .HasMeta}}{{.Meta.Type}}{{else}}{{.Row.Type}}{{end}}{{if .Row.Season}} · S{{.Row.Season}}E{{.Row.Episode}}{{end}}</div>
+      <div class="meta-kicker">{{if .HasMeta}}{{.Meta.Type}}{{else}}{{.Row.Type}}{{end}}{{if and .Row.Season (not .IsGroup)}} · S{{.Row.Season}}E{{.Row.Episode}}{{end}}</div>
       <h2>{{.Row.Title}}</h2>
       <div class="meta-badges">
         {{if .Meta.ReleaseInfo}}<span class="badge">{{.Meta.ReleaseInfo}}</span>{{end}}
@@ -102,7 +143,11 @@ const fragTemplates = `
       <span>Trakt</span>{{srcCell .Row.OnTrakt}}
     </div>
     <div class="row" style="margin-top:.4rem">
+      {{if .IsGroup}}
+      <span class="muted">Watched: {{.GroupWatched}}/{{.GroupCount}} episodes{{if and (gt .GroupWatched 0) (not .Row.LastPlayedAt.IsZero)}} · last {{.Row.LastPlayedAt | shortTime}}{{end}}</span>
+      {{else}}
       <span class="muted">Watched: {{if .Row.Watched}}yes{{else}}no{{end}}{{if and .Row.Watched (not .Row.WatchedAt.IsZero)}} · {{.Row.WatchedAt | shortTime}}{{end}}</span>
+      {{end}}
     </div>
     {{if .Row.LastError}}<div class="line err">✗ {{.Row.LastError}}</div>{{end}}
   </div>

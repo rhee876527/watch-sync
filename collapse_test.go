@@ -1,0 +1,180 @@
+package main
+
+import "testing"
+
+func epRow(pid string, s, e int) LibraryRow {
+	return libraryRowFor(Item{ProviderID: pid, Type: Episode, Title: "Show", Season: &s, Episode: &e})
+}
+
+func seriesRow(pid string) LibraryRow {
+	return libraryRowFor(Item{ProviderID: pid, Type: Series, Title: "Show"})
+}
+
+func TestCollapseDisabledPassesThrough(t *testing.T) {
+	rows := []LibraryRow{epRow("tt1", 1, 1), epRow("tt1", 1, 2)}
+	out := collapseEpisodes(rows, false)
+	if len(out) != 2 {
+		t.Fatalf("filtered pass-through returned %d rows, want 2", len(out))
+	}
+	for _, d := range out {
+		if d.IsGroup {
+			t.Fatalf("filtered view must not collapse, got group %+v", d)
+		}
+	}
+}
+
+func TestCollapseGroupsEpisodes(t *testing.T) {
+	rows := []LibraryRow{
+		epRow("tt1", 1, 1),
+		epRow("tt1", 1, 2),
+		epRow("tt1", 2, 1),
+		libraryRowFor(Item{ProviderID: "ttmx", Type: Movie, Title: "A Movie"}),
+	}
+	out := collapseEpisodes(rows, true)
+	if len(out) != 2 {
+		t.Fatalf("got %d rows, want 2 (series group + movie)", len(out))
+	}
+	if out[0].Row.ProviderID != "tt1" || !out[0].IsGroup {
+		t.Fatalf("expected tt1 group first, got %+v", out[0])
+	}
+	if out[0].Count != 3 {
+		t.Fatalf("group count=%d, want 3", out[0].Count)
+	}
+	// Group position preserved: first occurrence (S1E1) sorts first in title order.
+	if out[0].Episodes[0].Key() != "episode:tt1:1:1" {
+		t.Fatalf("members not numerically sorted, first=%s", out[0].Episodes[0].Key())
+	}
+	if out[0].Episodes[2].Key() != "episode:tt1:2:1" {
+		t.Fatalf("member season order wrong, third=%s", out[0].Episodes[2].Key())
+	}
+	if out[1].Row.ProviderID != "ttmx" || out[1].IsGroup {
+		t.Fatalf("movie should pass through, got %+v", out[1])
+	}
+}
+
+func TestCollapseLoneEpisodeNotGrouped(t *testing.T) {
+	rows := []LibraryRow{epRow("tt1", 5, 3)}
+	out := collapseEpisodes(rows, true)
+	if len(out) != 1 || out[0].IsGroup {
+		t.Fatalf("lone episode must render as a normal row, got %+v", out)
+	}
+}
+
+func TestCollapseAcrossFilteredQueries(t *testing.T) {
+	rows := []LibraryRow{epRow("tt1", 1, 1), epRow("tt1", 1, 2)}
+	for _, enable := range []bool{false, true} {
+		out := collapseEpisodes(rows, enable)
+		if enable && len(out) != 1 {
+			t.Fatalf("enabled got %d rows, want 1 group", len(out))
+		}
+		if !enable && len(out) != 2 {
+			t.Fatalf("disabled got %d rows, want 2", len(out))
+		}
+	}
+}
+
+func TestCollapseMergesSeriesIntoGroup(t *testing.T) {
+	rows := []LibraryRow{
+		seriesRow("tt1"),
+		epRow("tt1", 5, 1),
+		epRow("tt1", 5, 2),
+	}
+	out := collapseEpisodes(rows, true)
+	if len(out) != 1 {
+		t.Fatalf("series + episodes must collapse to one row, got %d", len(out))
+	}
+	g := out[0]
+	if !g.IsGroup {
+		t.Fatalf("expected a group, got %+v", g)
+	}
+	if g.Row.Type != Series {
+		t.Fatalf("series row should be the representative, got %+v", g.Row)
+	}
+	if g.Count != 2 {
+		t.Fatalf("count=%d, want 2 (series must not be counted)", g.Count)
+	}
+	if g.Episodes[0].Key() != "episode:tt1:5:1" || g.Episodes[1].Key() != "episode:tt1:5:2" {
+		t.Fatalf("members not numerically sorted: %v", g.Episodes)
+	}
+}
+
+func TestCollapseSeriesBeforeAndAfterEpisodes(t *testing.T) {
+	// Series row preceding the episodes.
+	pre := collapseEpisodes([]LibraryRow{seriesRow("tt1"), epRow("tt1", 1, 1), epRow("tt1", 1, 2)}, true)
+	if len(pre) != 1 || !pre[0].IsGroup {
+		t.Fatalf("series-before must collapse, got %+v", pre)
+	}
+	// Series row trailing the episodes (different order in the title-sorted list).
+	post := collapseEpisodes([]LibraryRow{epRow("tt1", 1, 1), epRow("tt1", 1, 2), seriesRow("tt1")}, true)
+	if len(post) != 1 || !post[0].IsGroup {
+		t.Fatalf("series-after must collapse, got %+v", post)
+	}
+	if post[0].Row.Type != Series {
+		t.Fatalf("series-after representative should be series, got %+v", post[0].Row)
+	}
+}
+
+func TestCollapseSeriesPlusSingleEpisodeIsOneGroup(t *testing.T) {
+	// A series with exactly one episode must be a single (grouped) item, not a
+	// series card plus a lone-episode card.
+	out := collapseEpisodes([]LibraryRow{seriesRow("tt1"), epRow("tt1", 1, 1)}, true)
+	if len(out) != 1 || !out[0].IsGroup {
+		t.Fatalf("series + one episode must be one group, got %+v", out)
+	}
+	if out[0].Count != 1 {
+		t.Fatalf("count=%d, want 1", out[0].Count)
+	}
+}
+
+func TestCollapseSeriesWithoutEpisodesStandsAlone(t *testing.T) {
+	out := collapseEpisodes([]LibraryRow{seriesRow("tt1")}, true)
+	if len(out) != 1 || out[0].IsGroup {
+		t.Fatalf("series with no episodes stays a standalone card, got %+v", out)
+	}
+}
+func TestCollapseAggregates(t *testing.T) {
+	row := func(s, e int, w, jf bool, res string) LibraryRow {
+		r := libraryRowFor(Item{ProviderID: "tt1", Type: Episode, Title: "Show", Season: &s, Episode: &e, Watched: w})
+		r.InJellyfin, r.InStremio, r.LastResolution = jf, true, res
+		return r
+	}
+	w1 := row(1, 1, true, true, "")
+	r2 := row(1, 2, true, false, "")
+	r3 := row(3, 1, false, false, "source")
+	out := collapseEpisodes([]LibraryRow{w1, r2, r3}, true)
+	if len(out) != 1 || !out[0].IsGroup {
+		t.Fatalf("expected one group, got %+v", out)
+	}
+	g := out[0]
+	if g.Count != 3 || g.WatchedCount != 2 {
+		t.Fatalf("count=%d watched=%d, want 3/2", g.Count, g.WatchedCount)
+	}
+	if !g.AnyStremio || !g.AnyJellyfin {
+		t.Fatalf("source presence should aggregate to any, got %+v", g)
+	}
+	if g.SyncedCount != 1 {
+		t.Fatalf("synced aggregate=%d, want 1", g.SyncedCount)
+	}
+	if g.Seasons != "S1, S3" {
+		t.Fatalf("Seasons=%q, want \"S1, S3\"", g.Seasons)
+	}
+}
+
+func TestSeasonRange(t *testing.T) {
+	cases := []struct {
+		in   []int
+		want string
+	}{
+		{[]int{1}, "S1"},
+		{[]int{1, 2, 3}, "S1–S3"},
+		{[]int{1, 3}, "S1, S3"},
+		{[]int{3, 1, 2}, "S1–S3"},
+		{[]int{1, 2, 5, 6}, "S1–S2, S5–S6"},
+		{nil, ""},
+	}
+	for _, c := range cases {
+		if got := seasonRange(append([]int(nil), c.in...)); got != c.want {
+			t.Fatalf("seasonRange(%v)=%q, want %q", c.in, got, c.want)
+		}
+	}
+}
