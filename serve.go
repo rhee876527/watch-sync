@@ -778,7 +778,15 @@ func toastMsg(dry bool, res *RunResult) string {
 	}
 	extra := ""
 	if list := uniqueStrings(res.PushedList); len(list) > 0 {
-		extra = fmt.Sprintf(" (%s)", strings.Join(list, ", "))
+		shown := list
+		if len(shown) > 3 {
+			shown = shown[:3]
+		}
+		s := strings.Join(shown, ", ")
+		if len(list) > 3 {
+			s += fmt.Sprintf(" and %d more", len(list)-3)
+		}
+		extra = fmt.Sprintf(" (%s)", s)
 	}
 	if dry {
 		return fmt.Sprintf("%s complete — pulled %d · would push %d%s", verb, res.Pulled, len(res.PushedList), extra)
