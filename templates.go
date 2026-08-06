@@ -24,7 +24,7 @@ const fragTemplates = `
   {{end}}
 </div>
 
-<p class="hint">Last run: {{if .LastRun}}{{.LastRun}}{{else}}never{{end}} · auto-sync only propagates future scrobbles</p>
+<p class="hint">Last run: {{if .LastRun}}{{.LastRun}}{{else}}never{{end}} · syncs only write changes that happened after the first sync</p>
 {{end}}
 
 {{define "items"}}
@@ -162,8 +162,8 @@ const fragTemplates = `
 
 {{define "actions"}}
 <div class="card">
-  <h2>Sync</h2>
-  <p class="hint">Pulls the latest state from configured services, then auto-pushes changes to each enabled target. Auto-sync only propagates future scrobbles.</p>
+  <h2>Manual sync</h2>
+  <p class="hint">Runs the full cycle now: reads each service's library, then writes changes back to any service whose auto-push is on. Dry run previews the cycle without changing anything.</p>
   {{if .AnyService}}
   <div class="row">
     <button class="primary" data-on:click="@post('/actions/sync')" data-indicator:syncBusy>Sync now</button>
@@ -178,13 +178,13 @@ const fragTemplates = `
 
 <div class="card">
   <h2>Auto-push</h2>
-  <p class="hint">When a sync run happens, changes are pushed to each enabled target. Toggle each service's auto-push below.</p>
+  <p class="hint">When on, every sync — manual or auto — will automatically write this service's changes back to it. Off means syncs only read from this service.</p>
   <div class="row">
     {{if .JFConfigured}}
-    <button data-on:click__viewtransition="$target = 'jellyfin'; @post('/actions/toggle-push')" data-indicator:pushBusy>Jellyfin auto-push: {{if .JFPush}}on{{else}}off{{end}}</button>
+    <button data-on:click__viewtransition="$target = 'jellyfin'; @post('/actions/toggle-push')" data-indicator:pushBusy>Push to Jellyfin: {{if .JFPush}}on{{else}}off{{end}}</button>
     {{end}}
     {{if .STConfigured}}
-    <button data-on:click__viewtransition="$target = 'stremio'; @post('/actions/toggle-push')" data-indicator:pushBusy>Stremio auto-push: {{if .STPush}}on{{else}}off{{end}}</button>
+    <button data-on:click__viewtransition="$target = 'stremio'; @post('/actions/toggle-push')" data-indicator:pushBusy>Push to Stremio: {{if .STPush}}on{{else}}off{{end}}</button>
     {{end}}
     {{if not .AnyService}}<p class="hint">No services configured to push to.</p>{{end}}
   </div>
@@ -232,13 +232,13 @@ const fragTemplates = `
     <label class="field"><span>URL</span><input type="url" data-bind="jellyfin.url" placeholder="http://localhost:8096"></label>
     <label class="field"><span>API key</span><input type="password" data-bind="jellyfin.api_key"></label>
     <label class="field"><span>User id (blank = auto-resolve)</span><input type="text" data-bind="jellyfin.user_id"></label>
-    <label class="switch"><input type="checkbox" data-bind="jellyfin.push"> <span>auto-push to Jellyfin</span></label>
+    <label class="switch"><input type="checkbox" data-bind="jellyfin.push"> <span>Push to Jellyfin</span></label>
   </div>
 
   <div class="card">
     <h2>Stremio</h2>
     <label class="field"><span>authKey (paste from Stremio profile, or login)</span><input type="password" data-bind="stremio.auth_key"></label>
-    <label class="switch"><input type="checkbox" data-bind="stremio.push"> <span>auto-push to Stremio</span></label>
+    <label class="switch"><input type="checkbox" data-bind="stremio.push"> <span>Push to Stremio</span></label>
   </div>
 
   <div class="card">
@@ -257,7 +257,7 @@ const fragTemplates = `
     <h2>Sync</h2>
     <label class="switch"><input type="checkbox" data-bind="sync_progress"> <span>sync resume progress</span></label>
     <label class="field"><span>Auto-sync interval (seconds, 0 = off)</span><input type="number" min="0" data-bind="interval"></label>
-    <p class="hint">Auto-sync only propagates future scrobbles (PRD §7).</p>
+    <p class="hint">How often the full cycle runs automatically. On each run, services with auto-push on also get their changes written back.</p>
   </div>
 
   <div class="card">
