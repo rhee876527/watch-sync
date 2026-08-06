@@ -341,7 +341,19 @@ type itemsData struct {
 	Status string
 	Type   string
 	Query  string
+	// Pagination (10 rows per page). Prev/Next are pre-clamped page numbers so
+	// the template never issues an out-of-range request.
+	Page       int
+	TotalPages int
+	Total      int
+	Start      int
+	End        int
+	Prev       int
+	Next       int
 }
+
+// pageSize is the Items view page size (rows per page).
+const pageSize = 10
 
 type detailData struct {
 	Row     LibraryRow
@@ -471,6 +483,7 @@ func (s *Server) partialItems(w http.ResponseWriter, r *http.Request) {
 		Status string `json:"status"`
 		Type   string `json:"type"`
 		Query  string `json:"query"`
+		Page   int    `json:"page"`
 	}
 	_ = datastar.ReadSignals(r, &sig)
 	rows, err := s.store.ListLibrary(sig.Status, sig.Type, sig.Query)
@@ -510,12 +523,51 @@ func (s *Server) partialItems(w http.ResponseWriter, r *http.Request) {
 			display[i].Row.Rating = string(rb)
 		}
 	}
-	frag, err := s.render("items", itemsData{Rows: display, Status: sig.Status, Type: sig.Type, Query: sig.Query})
+	// Paginate AFTER collapse/enrich so page boundaries land on display rows
+	// (a collapsed series counts as one row), never mid-group.
+	total := len(display)
+	totalPages := (total + pageSize - 1) / pageSize
+	page := sig.Page
+	if page < 1 {
+		page = 1
+	}
+	if page > totalPages {
+		page = totalPages
+	}
+	prev, next := page-1, page+1
+	if prev < 1 {
+		prev = 1
+	}
+	if next > totalPages {
+		next = totalPages
+	}
+	start, end := 0, 0
+	var pageRows []displayRow
+	if total > 0 {
+		start = (page-1)*pageSize + 1
+		lo := (page - 1) * pageSize
+		hi := lo + pageSize
+		if hi > total {
+			hi = total
+		}
+		end = hi
+		pageRows = display[lo:hi]
+	}
+	frag, err := s.render("items", itemsData{Rows: pageRows, Status: sig.Status, Type: sig.Type, Query: sig.Query,
+		Page: page, TotalPages: totalPages, Total: total, Start: start, End: end, Prev: prev, Next: next})
 	if err != nil {
 		http.Error(w, err.Error(), 500)
 		return
 	}
-	s.patch(w, r, "items-body", frag)
+	pagerFrag, err := s.render("itemsPager", itemsData{Rows: pageRows, Status: sig.Status, Type: sig.Type, Query: sig.Query,
+		Page: page, TotalPages: totalPages, Total: total, Start: start, End: end, Prev: prev, Next: next})
+	if err != nil {
+		http.Error(w, err.Error(), 500)
+		return
+	}
+	sse := datastar.NewSSE(w, r)
+	_ = sse.PatchElements(frag, datastar.WithModeInner(), datastar.WithSelector("#items-body"))
+	_ = sse.PatchElements(pagerFrag, datastar.WithModeInner(), datastar.WithSelector("#items-pager"))
 }
 
 // detailDataFor resolves the library row behind a detail/live request: either

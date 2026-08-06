@@ -73,6 +73,22 @@ const fragTemplates = `
   {{end}}
 {{end}}
 
+{{define "itemsPager"}}
+{{if .Total}}
+<div class="pager">
+  {{if gt .TotalPages 1}}
+  <button class="pager-btn" data-on:click="$page = 1; @get('/partials/items')" {{if le .Page 1}}disabled{{end}} aria-label="first page">«</button>
+  <button class="pager-btn" data-on:click="$page = {{.Prev}}; @get('/partials/items')" {{if le .Page 1}}disabled{{end}} aria-label="previous page">‹</button>
+  {{end}}
+  <span class="pager-info">{{if gt .TotalPages 1}}Page {{.Page}} of {{.TotalPages}} · {{end}}{{.Start}}–{{.End}} of {{.Total}}</span>
+  {{if gt .TotalPages 1}}
+  <button class="pager-btn" data-on:click="$page = {{.Next}}; @get('/partials/items')" {{if ge .Page .TotalPages}}disabled{{end}} aria-label="next page">›</button>
+  <button class="pager-btn" data-on:click="$page = {{.TotalPages}}; @get('/partials/items')" {{if ge .Page .TotalPages}}disabled{{end}} aria-label="last page">»</button>
+  {{end}}
+</div>
+{{end}}
+{{end}}
+
 {{define "itemCells"}}
     <td>{{if .PosterURL}}<img class="poster" src="{{.PosterURL}}" {{if $fb := optFallback .PosterURL (metahubPoster .ProviderID)}}data-fb="{{$fb}}"{{end}} loading="lazy" alt="">{{else}}<span class="poster"></span>{{end}}</td>
     <td>
