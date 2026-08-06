@@ -40,11 +40,10 @@ const fragTemplates = `
       <div class="item-title">{{.Row.Title}}</div>
       <div class="item-meta">
         <span class="badge">{{.Count}} episodes</span>
-        {{if .Seasons}}<span class="muted small">{{.Seasons}}</span>{{end}}
-        {{if gt .WatchedCount 0}}<span class="badge ok">{{.WatchedCount}}/{{.Count}} watched</span>{{end}}
         {{if .Row.Year}}<span class="badge">{{.Row.Year}}</span>{{end}}
         {{if .Row.Rating}}<span class="badge gold">★ {{.Row.Rating}}</span>{{end}}
         {{if .Row.Genres}}<span class="muted small">{{.Row.Genres}}</span>{{end}}
+        {{if gt .WatchedCount 0}}<span class="badge ok">{{.WatchedCount}}/{{.Count}} watched</span>{{end}}
       </div>
     </td>
     <td>series</td>
@@ -105,7 +104,8 @@ const fragTemplates = `
       <div class="meta-badges">
         {{if .Meta.ReleaseInfo}}<span class="badge">{{.Meta.ReleaseInfo}}</span>{{end}}
         <span id="detail-rating" class="badge gold">{{if .Meta.ImdbRating}}★ {{.Meta.ImdbRating}}{{end}}</span>
-        {{if .Meta.Runtime}}<span class="badge">{{.Meta.Runtime}}</span>{{end}}
+        {{if eq .Row.Type "movie"}}{{if .Meta.Runtime}}<span class="badge">{{.Meta.Runtime}}</span>{{end}}{{end}}
+        {{if and (eq .Row.Type "episode") (not .IsGroup)}}{{if .EpisodeRuntime}}<span class="badge">{{.EpisodeRuntime}}</span>{{end}}{{end}}
         {{range .Meta.Genres}}<span class="badge">{{.}}</span>{{end}}
       </div>
       <div class="meta-links">

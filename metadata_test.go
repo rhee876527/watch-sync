@@ -421,8 +421,10 @@ func TestFormatTMDBRuntime(t *testing.T) {
 		want    string
 	}{
 		{142, "2h 22m"},
-		{120, "2h 00m"},
-		{45, "0h 45m"},
+		{120, "2h"},
+		{62, "1h 2m"},
+		{60, "1h"},
+		{45, "45m"},
 		{0, ""},
 		{-5, ""},
 	}
@@ -495,23 +497,26 @@ func TestEpisodeSynopsisCinemetaFromCache(t *testing.T) {
 
 func TestResolveEpisodeSynopsisCinemetaAfterTVmazeMiss(t *testing.T) {
 	it := Item{ProviderID: "tt0903747", Type: Episode, Season: iptr(1), Episode: iptr(2)}
-	// The blob is already loaded (the detail path passes it in); its Videos
-	// map answers the common case with no network at all.
+	// Cinemeta's cached Videos map answers the synopsis/title for free, but it
+	// carries no runtime, so the runtime is resolved separately from TVmaze.
 	m := CinMeta{ID: "tt0903747", Name: "Breaking Bad",
 		Videos: []CinVideo{{Season: 1, Episode: 2, Title: "Cat's in the Bag...", Overview: "Walt and Jesse clean up."}}}
-	var tvhits int
-	testTVmazeServer(t, func(w http.ResponseWriter, r *http.Request) { tvhits++ })
-	var tmdbHits int
-	testTMDBServer(t, func(w http.ResponseWriter, r *http.Request) {
-		tmdbHits++
-		http.Error(w, "down", 500)
+	testTVmazeServer(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/lookup/shows":
+			_, _ = w.Write([]byte(`{"id":169,"name":"Breaking Bad"}`))
+		case r.URL.Path == "/shows/169/episodebynumber":
+			_, _ = w.Write([]byte(`{"name":"Cat's in the Bag...","summary":"x","runtime":58}`))
+		default:
+			http.Error(w, "not found", 404)
+		}
 	})
-	title, syn, ok := resolveEpisodeSynopsis(context.Background(), it, m, nil)
+	title, syn, rt, ok := resolveEpisodeSynopsis(context.Background(), it, m, nil)
 	if !ok || title != "Cat's in the Bag..." || syn == "" {
 		t.Fatalf("got ok=%v title=%q", ok, title)
 	}
-	if tvhits != 0 || tmdbHits != 0 {
-		t.Fatalf("cached cinemeta must satisfy with zero network, tv=%d tmdb=%d", tvhits, tmdbHits)
+	if rt != "58m" {
+		t.Fatalf("cinemeta has no runtime, expected TVmaze fallback, got %q", rt)
 	}
 }
 
@@ -529,14 +534,17 @@ func TestResolveEpisodeSynopsisFallsThroughToTVmaze(t *testing.T) {
 			if r.URL.Query().Get("season") != "1" || r.URL.Query().Get("number") != "1" {
 				t.Errorf("episodebynumber query wrong: %v", r.URL.Query())
 			}
-			_, _ = w.Write([]byte(`{"name":"Pilot","summary":"<p>Walter White turns to a life of crime.</p>"}`))
+			_, _ = w.Write([]byte(`{"name":"Pilot","summary":"<p>Walter White turns to a life of crime.</p>","runtime":58}`))
 		default:
 			http.Error(w, "not found", 404)
 		}
 	})
-	title, syn, ok := resolveEpisodeSynopsis(context.Background(), it, m, nil)
+	title, syn, rt, ok := resolveEpisodeSynopsis(context.Background(), it, m, nil)
 	if !ok || title != "Pilot" || syn != "Walter White turns to a life of crime." {
 		t.Fatalf("got ok=%v title=%q syn=%q", ok, title, syn)
+	}
+	if rt != "58m" {
+		t.Fatalf("got runtime %q, want 58m", rt)
 	}
 }
 
@@ -551,15 +559,18 @@ func TestResolveEpisodeSynopsisFallsThroughToTMDB(t *testing.T) {
 		case r.URL.Path == "/find/tt0903747":
 			_, _ = w.Write([]byte(`{"tv_results":[{"id":1418,"name":"Breaking Bad"}],"movie_results":[]}`))
 		case r.URL.Path == "/tv/1418/season/1/episode/1":
-			_, _ = w.Write([]byte(`{"name":"Pilot","overview":"Walt enters the drug trade."}`))
+			_, _ = w.Write([]byte(`{"name":"Pilot","overview":"Walt enters the drug trade.","runtime":60}`))
 		default:
 			t.Errorf("unexpected path %q", r.URL.Path)
 			http.Error(w, "not found", 404)
 		}
 	})
-	title, syn, ok := resolveEpisodeSynopsis(context.Background(), it, CinMeta{ID: "tt0903747", Name: "Breaking Bad"}, nil)
+	title, syn, rt, ok := resolveEpisodeSynopsis(context.Background(), it, CinMeta{ID: "tt0903747", Name: "Breaking Bad"}, nil)
 	if !ok || title != "Pilot" || syn != "Walt enters the drug trade." {
 		t.Fatalf("got ok=%v title=%q syn=%q", ok, title, syn)
+	}
+	if rt != "1h" {
+		t.Fatalf("got runtime %q, want 1h", rt)
 	}
 }
 

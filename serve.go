@@ -354,11 +354,13 @@ type detailData struct {
 	IsGroup      bool
 	GroupCount   int
 	GroupWatched int
-	// EpisodeTitle/Synopsis carry the resolved single-episode title and its
-	// own synopsis (metadata.go resolveEpisodeSynopsis). HasEpisodeSynopsis
-	// gates the episode-first description block in the detail modal.
+	// EpisodeTitle/Synopsis/Runtime carry the resolved single-episode title,
+	// synopsis, and runtime (metadata.go resolveEpisodeSynopsis).
+	// HasEpisodeSynopsis gates the episode-first description block in the
+	// detail modal.
 	EpisodeTitle       string
 	EpisodeSynopsis    string
+	EpisodeRuntime     string
 	HasEpisodeSynopsis bool
 }
 
@@ -604,8 +606,8 @@ func (s *Server) partialDetail(w http.ResponseWriter, r *http.Request) {
 	// common case — with the other providers only as fallbacks for episodes
 	// Cinemeta doesn't list.
 	if data.Row.Type == Episode && !data.IsGroup {
-		if title, syn, ok := resolveEpisodeSynopsis(ctx, data.Row.Item, meta, s.jellyfinClient()); ok {
-			data.EpisodeTitle, data.EpisodeSynopsis, data.HasEpisodeSynopsis = title, syn, true
+		if title, syn, rt, ok := resolveEpisodeSynopsis(ctx, data.Row.Item, meta, s.jellyfinClient()); ok {
+			data.EpisodeTitle, data.EpisodeSynopsis, data.EpisodeRuntime, data.HasEpisodeSynopsis = title, syn, rt, true
 		}
 	}
 	frag, terr := s.render("detail", data)
