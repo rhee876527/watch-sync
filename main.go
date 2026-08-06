@@ -23,14 +23,18 @@ func main() {
 		fs := flag.NewFlagSet(cmd, flag.ExitOnError)
 		db := fs.String("db", defaultDB(), "sqlite database path")
 		dev := fs.Bool("dev", false, "use seeded demo services instead of real ones")
+		noCache := fs.Bool("no-cache", false, "disable the content cache (always refetch metadata)")
 		fs.Parse(args)
+		metaCacheDisabled = *noCache
 		runSimple(cmd, *db, *dev)
 	case "push":
 		fs := flag.NewFlagSet("push", flag.ExitOnError)
 		db := fs.String("db", defaultDB(), "sqlite database path")
 		dev := fs.Bool("dev", false, "use seeded demo services instead of real ones")
+		noCache := fs.Bool("no-cache", false, "disable the content cache (always refetch metadata)")
 		mirror := fs.Bool("mirror", false, "destructive mirror (may unwatch)")
 		fs.Parse(args)
+		metaCacheDisabled = *noCache
 		rest := fs.Args()
 		if len(rest) != 2 {
 			fmt.Fprintln(os.Stderr, "usage: watch-sync push <from> <to> [--mirror]")
@@ -42,7 +46,9 @@ func main() {
 		db := fs.String("db", defaultDB(), "sqlite database path")
 		addr := fs.String("addr", "127.0.0.1:7331", "listen address")
 		dev := fs.Bool("dev", false, "use seeded demo services instead of real ones")
+		noCache := fs.Bool("no-cache", false, "disable the content cache (always refetch metadata)")
 		fs.Parse(args)
+		metaCacheDisabled = *noCache
 		runServe(*db, *addr, *dev)
 	case "help", "-h", "--help":
 		usage()
@@ -165,5 +171,7 @@ Usage:
 
 Flags:  -db <path>   sqlite database (default: $WATCH_SYNC_DB or ./watch-sync.db)
         -dev         use seeded demo services (no real credentials needed)
+        -no-cache    disable the content cache: every read refetches metadata
+                     from the live sources (dev use)
 `)
 }

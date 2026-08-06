@@ -2,6 +2,13 @@ package main
 
 import "time"
 
+// metaCacheDisabled is a global on/off switch for the whole content cache.
+// When true, nothing is ever considered fresh, so every read refetches from
+// the live sources (stale values still serve as the last-resort fallback on a
+// fetch error). It's a dev tool — the -no-cache flag turns it on; leave it
+// off in normal operation so the TTLs below apply.
+var metaCacheDisabled bool
+
 // Kind identifies a distinct content category in the cache. Each kind has its
 // own TTL, defined centrally in ttlFor below — the single place to tune how
 // fresh any given piece of content must be.
@@ -19,6 +26,9 @@ const (
 // fresh. Content that must always reflect live DB state (sync/presence) is
 // never stored here at all.
 func (s *Store) ttlFor(k Kind) time.Duration {
+	if metaCacheDisabled {
+		return 0
+	}
 	switch k {
 	case KindStaticMeta:
 		return 15 * 24 * time.Hour

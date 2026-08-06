@@ -140,13 +140,11 @@ func itemMetaType(it Item) string {
 	return "series" // episodes and series share the series record
 }
 
-// itemMetaKey is the static-meta cache key. The "v3" prefix invalidates
-// entries written before the Cinemeta videos[] capture so the new per-episode
-// videos field (episode titles/synopses) refetches on the first run after the
-// upgrade — the same forward-compat pattern the "v2" bump used for the TMDB
-// fields.
+// itemMetaKey is the static cache key for an item's metadata. It is stable —
+// no per-feature versioning. Cache invalidation is a single global on/off
+// switch (metaCacheDisabled in cache.go), so keys never need to change.
 func itemMetaKey(it Item) string {
-	return "meta:v3:" + itemMetaType(it) + ":" + it.ProviderID
+	return "meta:" + itemMetaType(it) + ":" + it.ProviderID
 }
 
 // fetchCinemeta GETs v3-cinemeta.strem.io/meta/{type}/{id}.json (public, no
@@ -296,8 +294,9 @@ func fetchMetadata(ctx context.Context, it Item) (CinMeta, error) {
 	}
 	// Trailer: Cinemeta's trailers[] is the primary source; TMDB's /videos
 	// covers the rest. Movie director falls back to TMDB credits when Cinemeta
-	// lacked one.
-	if m.TrailerURL == "" || (mtype == "movie" && len(m.Director) == 0) {
+	// lacked one, and a movie's thin cast (Cinemeta often yields ~3) is
+	// enriched with TMDB's full credits cast.
+	if m.TrailerURL == "" || (mtype == "movie" && (len(m.Director) == 0 || len(m.Cast) < 8)) {
 		enrichTMDB(ctx, it.ProviderID, &m)
 	}
 	return m, nil
@@ -728,23 +727,33 @@ func mergeTVmazeCast(ctx context.Context, imdbID string, m *CinMeta) {
 	if err != nil || len(cast) == 0 {
 		return
 	}
-	// Keep the primary source's order first, then append TVmaze names that
-	// aren't already present.
-	seen := make(map[string]bool, len(m.Cast)+len(cast))
-	merged := make([]string, 0, len(m.Cast)+len(cast))
-	for _, n := range m.Cast {
+	m.Cast = mergeCast(m.Cast, cast)
+}
+
+// maxCast is the largest cast list rendered in a detail view. TV series and
+// movies both funnel their merged cast through here so the cap is enforced in
+// one place.
+const maxCast = 20
+
+// mergeCast keeps the primary source's order first, then appends names from
+// add that aren't already present, capped at maxCast. Shared by the TVmaze
+// series merge and the TMDB movie cast enrichment.
+func mergeCast(primary, add []string) []string {
+	seen := make(map[string]bool, len(primary)+len(add))
+	merged := make([]string, 0, min(len(primary)+len(add), maxCast))
+	for _, n := range primary {
 		if n != "" && !seen[n] {
 			seen[n] = true
 			merged = append(merged, n)
 		}
 	}
-	for _, n := range cast {
-		if n != "" && !seen[n] {
+	for _, n := range add {
+		if n != "" && !seen[n] && len(merged) < maxCast {
 			seen[n] = true
 			merged = append(merged, n)
 		}
 	}
-	m.Cast = merged
+	return merged
 }
 
 // ---- TMDB metadata source ----
@@ -807,7 +816,7 @@ func tmdbFind(ctx context.Context, imdbID string) (tmdbFindResult, error) {
 			VoteAverage  float64 `json:"vote_average"`
 		} `json:"tv_results"`
 	}
-	b, err := tmdbGet(ctx, "/find/"+url.PathEscape(imdbID))
+	b, err := tmdbGet(ctx, "/find/"+url.PathEscape(imdbID)+"?external_source=imdb_id")
 	if err != nil {
 		return tmdbFindResult{}, err
 	}
@@ -1039,8 +1048,8 @@ func fetchTMDB(ctx context.Context, mtype, imdbID string) (CinMeta, error) {
 	}
 	if cast, director, cerr := tmdbCredits(ctx, f); cerr == nil {
 		m.Cast = cast
-		if len(m.Cast) > 12 {
-			m.Cast = m.Cast[:12]
+		if len(m.Cast) > maxCast {
+			m.Cast = m.Cast[:maxCast]
 		}
 		if f.Kind == "movie" && len(director) > 0 {
 			m.Director = director
@@ -1071,8 +1080,9 @@ func fetchTMDBCreator(ctx context.Context, imdbID string) ([]string, error) {
 }
 
 // enrichTMDB fills the TMDB-backed fields Cinemeta/TVmaze left empty: the
-// trailer (/videos) and, for movies, the director (credits). Best effort —
-// any failure leaves m unchanged so the detail view keeps the primary data.
+// trailer (/videos) and, for movies, the director (credits) plus a fuller
+// cast when the primary source returned only a thin one. Best effort — any
+// failure leaves m unchanged so the detail view keeps the primary data.
 func enrichTMDB(ctx context.Context, imdbID string, m *CinMeta) {
 	f, err := tmdbFind(ctx, imdbID)
 	if err != nil {
@@ -1083,9 +1093,19 @@ func enrichTMDB(ctx context.Context, imdbID string, m *CinMeta) {
 			m.TrailerURL = trailer
 		}
 	}
-	if f.Kind == "movie" && len(m.Director) == 0 {
-		if _, director, cerr := tmdbCredits(ctx, f); cerr == nil && len(director) > 0 {
+	if f.Kind == "movie" && (len(m.Director) == 0 || len(m.Cast) < 8) {
+		cast, director, cerr := tmdbCredits(ctx, f)
+		if cerr != nil {
+			return
+		}
+		if len(m.Director) == 0 && len(director) > 0 {
 			m.Director = director
+		}
+		// Cinemeta carries only a handful of cast for movies (often 3) while
+		// TMDB lists the full cast. When the primary source yielded a thin
+		// cast, merge in TMDB's so the detail view stays rich.
+		if len(m.Cast) < 8 {
+			m.Cast = mergeCast(m.Cast, cast)
 		}
 	}
 }

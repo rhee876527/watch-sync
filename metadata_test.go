@@ -192,6 +192,10 @@ func TestFetchTMDB(t *testing.T) {
 		if r.URL.Query().Get("api_key") == "" {
 			t.Errorf("missing api_key")
 		}
+		if r.URL.Path == "/find/tt0111161" && r.URL.Query().Get("external_source") != "imdb_id" {
+			// The live TMDB /find endpoint 404s without external_source=imdb_id.
+			t.Errorf("find request missing external_source=imdb_id")
+		}
 		w.Header().Set("Content-Type", "application/json")
 		switch {
 		case r.URL.Path == "/find/tt0111161":
@@ -745,6 +749,48 @@ func TestClearMetaCache(t *testing.T) {
 	}
 }
 
+func TestNoCacheAlwaysRefetchesButUpdatesCache(t *testing.T) {
+	// With -no-cache (metaCacheDisabled), cachedBytes must never serve a fresh
+	// entry (always refetches) yet must still write the result back, so a
+	// later run without the flag reuses the updated value rather than seeing
+	// the old one.
+	old := metaCacheDisabled
+	metaCacheDisabled = true
+	defer func() { metaCacheDisabled = old }()
+
+	st := mustOpen(t)
+	defer st.Close()
+	fetches := 0
+	fetch := func() ([]byte, error) {
+		fetches++
+		return []byte("fresh"), nil
+	}
+
+	if b, err := st.cachedBytes(KindStaticMeta, "series:tt0096697", fetch); err != nil || string(b) != "fresh" {
+		t.Fatalf("first read: b=%q err=%v", b, err)
+	}
+	if fetches != 1 {
+		t.Fatalf("first read should fetch, got %d fetches", fetches)
+	}
+
+	// A cached value exists now, but the flag forces another fetch anyway.
+	if b, err := st.cachedBytes(KindStaticMeta, "series:tt0096697", fetch); err != nil || string(b) != "fresh" {
+		t.Fatalf("second read: b=%q err=%v", b, err)
+	}
+	if fetches != 2 {
+		t.Fatalf("cache disabled should refetch every read, got %d fetches", fetches)
+	}
+
+	// The write still landed, so turning the flag off reuses the fresh value.
+	metaCacheDisabled = false
+	if b, err := st.cachedBytes(KindStaticMeta, "series:tt0096697", fetch); err != nil || string(b) != "fresh" {
+		t.Fatalf("flag off should serve cache: b=%q err=%v", b, err)
+	}
+	if fetches != 2 {
+		t.Fatalf("flag off should not refetch, got %d fetches", fetches)
+	}
+}
+
 func TestSeriesReleaseInfo(t *testing.T) {
 	cases := []struct {
 		in, want string
@@ -880,6 +926,31 @@ func TestFetchTMDBNoKey(t *testing.T) {
 	}
 }
 
+func TestMergeCastCapsAtMax(t *testing.T) {
+	// Both the TV and movie cast paths funnel through mergeCast; the merged
+	// result must never exceed maxCast, primary-source order first.
+	var primary, add []string
+	for i := 0; i < maxCast; i++ {
+		primary = append(primary, "Primary"+itoa(i))
+	}
+	for i := 0; i < maxCast; i++ {
+		add = append(add, "Extra"+itoa(i))
+	}
+	got := mergeCast(primary, add)
+	if len(got) != maxCast {
+		t.Fatalf("mergeCast length = %d, want %d", len(got), maxCast)
+	}
+	// The primary 20 win; no extras should leak past the cap.
+	if got[0] != "Primary0" || got[maxCast-1] != "Primary"+itoa(maxCast-1) {
+		t.Fatalf("cap should keep primary order first, got %q..%q", got[0], got[maxCast-1])
+	}
+	// Fewer than maxCast is untouched and deduped.
+	short := mergeCast([]string{"A", "B"}, []string{"B", "C"})
+	if len(short) != 3 || short[2] != "C" {
+		t.Fatalf("mergeCast under cap wrong: %v", short)
+	}
+}
+
 func TestEnrichTMDBFillsMovieDirectorAndTrailer(t *testing.T) {
 	// Cinemeta covered a movie but left Director and Trailer empty; enrichTMDB
 	// backfills both from TMDB.
@@ -903,5 +974,141 @@ func TestEnrichTMDBFillsMovieDirectorAndTrailer(t *testing.T) {
 	}
 	if len(m.Director) != 1 || m.Director[0] != "Frank Darabont" {
 		t.Fatalf("director not filled: %v", m.Director)
+	}
+}
+
+func TestMergeTMDBCastMovie(t *testing.T) {
+	// Cinemeta yields a thin cast (3) for a movie; TMDB supplies the full
+	// credits cast. fetchMetadata should merge the two, TMDB order following
+	// Cinemeta's, with no duplicates, and still fill the director.
+	testCinemetaServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"meta":{"id":"tt0111161","name":"The Shawshank Redemption","type":"movie",
+			"cast":["Tim Robbins","Morgan Freeman","Bob Gunton"]}}`))
+	})
+	testTMDBServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/find/tt0111161":
+			_, _ = w.Write([]byte(`{"movie_results":[{"id":207,"title":"The Shawshank Redemption"}],"tv_results":[]}`))
+		case r.URL.Path == "/movie/207/videos":
+			_, _ = w.Write([]byte(`{"results":[]}`))
+		case r.URL.Path == "/movie/207/credits":
+			_, _ = w.Write([]byte(`{"cast":[{"name":"Tim Robbins"},{"name":"Morgan Freeman"},
+				{"name":"Bob Gunton"},{"name":"William Sadler"}],
+				"crew":[{"job":"Director","name":"Frank Darabont"}]}`))
+		default:
+			t.Errorf("unexpected path %q", r.URL.Path)
+			http.Error(w, "not found", 404)
+		}
+	})
+	testAgregarrServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`[{"imdbId":"tt0111161","rating":9.3,"votes":2800000}]`))
+	})
+
+	m, err := fetchMetadata(context.Background(), Item{ProviderID: "tt0111161", Type: Movie})
+	if err != nil {
+		t.Fatalf("fetchMetadata: %v", err)
+	}
+	want := []string{"Tim Robbins", "Morgan Freeman", "Bob Gunton", "William Sadler"}
+	if len(m.Cast) != len(want) {
+		t.Fatalf("merged cast = %v, want %v", m.Cast, want)
+	}
+	for i := range want {
+		if m.Cast[i] != want[i] {
+			t.Fatalf("merged cast[%d] = %q, want %q (full: %v)", i, m.Cast[i], want[i], m.Cast)
+		}
+	}
+	if len(m.Director) != 1 || m.Director[0] != "Frank Darabont" {
+		t.Fatalf("director not filled: %v", m.Director)
+	}
+}
+
+func TestMergeTMDBCastSkipsRichCast(t *testing.T) {
+	// When the primary source already gives a rich cast (>= 8) and a director,
+	// enrichTMDB should leave the cast alone and skip the credits request.
+	m := CinMeta{ID: "tt0111161", Name: "The Shawshank Redemption", Type: "movie",
+		Director: []string{"Frank Darabont"}, TrailerURL: "https://youtube.com/watch?v=x"}
+	for i := 0; i < 8; i++ {
+		m.Cast = append(m.Cast, "Actor")
+	}
+	before := append([]string(nil), m.Cast...)
+	testTMDBServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/find/tt0111161":
+			_, _ = w.Write([]byte(`{"movie_results":[{"id":207,"title":"The Shawshank Redemption"}],"tv_results":[]}`))
+		case r.URL.Path == "/movie/207/credits":
+			t.Errorf("credits should not be fetched with a rich cast")
+			http.Error(w, "not found", 404)
+		default:
+			http.Error(w, "not found", 404)
+		}
+	})
+	enrichTMDB(context.Background(), "tt0111161", &m)
+	if len(m.Cast) != len(before) {
+		t.Fatalf("cast should be unchanged with a rich cast, got %d", len(m.Cast))
+	}
+	for i := range before {
+		if m.Cast[i] != before[i] {
+			t.Fatalf("cast[%d] = %q, want %q", i, m.Cast[i], before[i])
+		}
+	}
+}
+
+func TestEnrichTMDBKeepsCastOnCreditsError(t *testing.T) {
+	// TMDB resolves the movie but its credits endpoint fails; the Cinemeta
+	// cast must be preserved so the detail view still shows something.
+	m := CinMeta{ID: "tt0111161", Name: "The Shawshank Redemption", Type: "movie",
+		Cast: []string{"Tim Robbins", "Morgan Freeman"}}
+	before := append([]string(nil), m.Cast...)
+	testTMDBServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/find/tt0111161":
+			_, _ = w.Write([]byte(`{"movie_results":[{"id":207,"title":"The Shawshank Redemption"}],"tv_results":[]}`))
+		case r.URL.Path == "/movie/207/credits":
+			http.Error(w, "boom", 500)
+		default:
+			http.Error(w, "not found", 404)
+		}
+	})
+	enrichTMDB(context.Background(), "tt0111161", &m)
+	if len(m.Cast) != len(before) {
+		t.Fatalf("cast changed on credits error: %v, want %v", m.Cast, before)
+	}
+	for i := range before {
+		if m.Cast[i] != before[i] {
+			t.Fatalf("cast[%d] = %q, want %q", i, m.Cast[i], before[i])
+		}
+	}
+}
+
+func TestEnrichTMDBKeepsCastOnEmptyCredits(t *testing.T) {
+	// TMDB resolves the movie but its credits endpoint returns no cast; the
+	// Cinemeta cast must still be preserved.
+	m := CinMeta{ID: "tt0111161", Name: "The Shawshank Redemption", Type: "movie",
+		Cast: []string{"Tim Robbins", "Morgan Freeman"}}
+	before := append([]string(nil), m.Cast...)
+	testTMDBServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/find/tt0111161":
+			_, _ = w.Write([]byte(`{"movie_results":[{"id":207,"title":"The Shawshank Redemption"}],"tv_results":[]}`))
+		case r.URL.Path == "/movie/207/credits":
+			_, _ = w.Write([]byte(`{"cast":[],"crew":[]}`))
+		default:
+			http.Error(w, "not found", 404)
+		}
+	})
+	enrichTMDB(context.Background(), "tt0111161", &m)
+	if len(m.Cast) != len(before) {
+		t.Fatalf("cast lost on empty TMDB cast: %v, want %v", m.Cast, before)
+	}
+	for i := range before {
+		if m.Cast[i] != before[i] {
+			t.Fatalf("cast[%d] = %q, want %q", i, m.Cast[i], before[i])
+		}
 	}
 }
