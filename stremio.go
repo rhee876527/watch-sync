@@ -2,9 +2,12 @@ package main
 
 import (
 	"bytes"
+	"compress/zlib"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -33,17 +36,33 @@ type stLibItem struct {
 }
 
 type stState struct {
-	Watched            string `json:"watched"` // movie: ISO-8601; series: bitfield
-	LastWatched        string `json:"lastWatched"`
-	VideoID            string `json:"video_id"`
-	TimeWatched        int64  `json:"timeWatched"`
-	OverallTimeWatched int64  `json:"overallTimeWatched"`
-	Duration           int64  `json:"duration"`
-	TimesWatched       int    `json:"timesWatched"`
-	FlaggedWatched     bool   `json:"flaggedWatched"`
-	TimeOffset         int64  `json:"timeOffset"`
-	LastVidReleased    string `json:"last_vid_released"`
-	NoNotif            bool   `json:"noNotif"`
+	Watched            string   `json:"watched"` // movie: ISO-8601; series: bitfield
+	LastWatched        string   `json:"lastWatched"`
+	VideoID            string   `json:"video_id"`
+	TimeWatched        int64    `json:"timeWatched"`
+	OverallTimeWatched int64    `json:"overallTimeWatched"`
+	Duration           int64    `json:"duration"`
+	TimesWatched       int      `json:"timesWatched"`
+	FlaggedWatched     flexBool `json:"flaggedWatched"`
+	TimeOffset         int64    `json:"timeOffset"`
+	LastVidReleased    string   `json:"last_vid_released"`
+	NoNotif            bool     `json:"noNotif"`
+}
+
+// flexBool accepts both real booleans and Stremio's 0/1 integers (the live
+// datastore emits flaggedWatched as a number).
+type flexBool bool
+
+func (f *flexBool) UnmarshalJSON(b []byte) error {
+	switch string(b) {
+	case "true", "1":
+		*f = true
+	case "false", "0", "null":
+		*f = false
+	default:
+		return fmt.Errorf("flexBool: unexpected value %s", b)
+	}
+	return nil
 }
 
 func (s *Stremio) Name() string { return "stremio" }
@@ -101,7 +120,10 @@ func (s *Stremio) call(ctx context.Context, endpoint string, req, out any) error
 }
 
 // load fetches the whole library and indexes it by _id. datastoreGet may
-// return result as an array or as result.library (object) — handle both.
+// return the result in several shapes, so we decode defensively:
+//   - a bare array of items          -> [ {_id:.., ...}, ... ]
+//   - a flat array of [key, value]   -> [ "_id", {..}, "_id", {..}, ... ]
+//   - an object                      -> { library: {...} } or { library: [...] }
 func (s *Stremio) load(ctx context.Context) error {
 	if s.lib != nil {
 		return nil
@@ -112,25 +134,72 @@ func (s *Stremio) load(ctx context.Context) error {
 	if err := s.call(ctx, "datastoreGet", req, &raw); err != nil {
 		return err
 	}
-	var arr []*stLibItem
-	if err := json.Unmarshal(raw, &arr); err == nil {
-		for _, it := range arr {
-			if it != nil {
-				s.lib[it.ID] = it
-			}
-		}
-		return nil
-	}
-	var obj struct {
-		Library map[string]*stLibItem `json:"library"`
-	}
-	if err := json.Unmarshal(raw, &obj); err != nil {
+	items, err := decodeLibItems(raw)
+	if err != nil {
 		return err
 	}
-	for id, it := range obj.Library {
-		s.lib[id] = it
+	for _, it := range items {
+		if it == nil {
+			continue
+		}
+		if it.ID == "" {
+			continue
+		}
+		s.lib[it.ID] = it
 	}
 	return nil
+}
+
+// decodeLibItems turns the raw datastoreGet result (in any of the shapes the
+// protocol produces) into a flat slice of library items.
+func decodeLibItems(raw json.RawMessage) ([]*stLibItem, error) {
+	// Shape 1: bare array of items.
+	var arr []*stLibItem
+	if err := json.Unmarshal(raw, &arr); err == nil {
+		return arr, nil
+	}
+	// Shape 2: wrapper object with a "library" field (map and/or array).
+	var obj struct {
+		Library json.RawMessage `json:"library"`
+	}
+	if err := json.Unmarshal(raw, &obj); err == nil && len(obj.Library) > 0 {
+		var inner []*stLibItem
+		if json.Unmarshal(obj.Library, &inner) == nil {
+			return inner, nil
+		}
+		var m map[string]*stLibItem
+		if json.Unmarshal(obj.Library, &m) == nil {
+			out := make([]*stLibItem, 0, len(m))
+			for _, it := range m {
+				out = append(out, it)
+			}
+			return out, nil
+		}
+	}
+	// Shape 3: flat array of [key, value] pairs.
+	var pairs []json.RawMessage
+	if err := json.Unmarshal(raw, &pairs); err == nil {
+		out := make([]*stLibItem, 0, len(pairs)/2+1)
+		for _, el := range pairs {
+			var it *stLibItem
+			if err := json.Unmarshal(el, &it); err != nil || it == nil {
+				continue
+			}
+			out = append(out, it)
+		}
+		if len(out) > 0 {
+			return out, nil
+		}
+	}
+	return nil, fmt.Errorf("stremio: unsupported library result shape: %s", truncateJSON(raw))
+}
+
+func truncateJSON(raw json.RawMessage) string {
+	s := string(raw)
+	if len(s) > 200 {
+		return s[:200] + "..."
+	}
+	return s
 }
 
 func (s *Stremio) Pull(ctx context.Context) ([]Item, error) {
@@ -139,10 +208,15 @@ func (s *Stremio) Pull(ctx context.Context) ([]Item, error) {
 	}
 	var out []Item
 	for id, it := range s.lib {
-		if it.Removed || it.Temp {
+		if it.Type != "movie" && it.Type != "series" {
 			continue
 		}
-		if it.Type != "movie" && it.Type != "series" {
+		// Watched ≠ played. timesWatched only counts play/resume events; a
+		// movie is only marked watched when Stremio flags it (flaggedWatched),
+		// and a series when its watched bitfield marks ≥1 episode. Ignoring
+		// this would report mere plays as fully watched.
+		watched := watchedState(it)
+		if !watched {
 			continue
 		}
 		item := Item{
@@ -151,7 +225,7 @@ func (s *Stremio) Pull(ctx context.Context) ([]Item, error) {
 			Title:      it.Name,
 			PosterURL:  it.Poster,
 		}
-		item.Watched = it.State.TimesWatched > 0
+		item.Watched = watched
 		if it.State.TimeOffset > 0 {
 			item.PositionMS = &it.State.TimeOffset
 		}
@@ -164,6 +238,40 @@ func (s *Stremio) Pull(ctx context.Context) ([]Item, error) {
 		out = append(out, item)
 	}
 	return out, nil
+}
+
+// watchedState reports whether the live library item is genuinely marked
+// watched: flaggedWatched for movies, a non-empty watched bitfield for series.
+func watchedState(it *stLibItem) bool {
+	if it.Type == "movie" {
+		return bool(it.State.FlaggedWatched)
+	}
+	return watchedBitCount(it.State.Watched) > 0
+}
+
+// watchedBitCount decodes the Stremio watched bitmask ({key}:{season}:{startEp}:
+// {maxEp}:{zlib bitfield}) and returns how many episodes it marks as watched.
+func watchedBitCount(w string) int {
+	if w == "" || strings.HasPrefix(w, "undefined:") {
+		return 0
+	}
+	bits := strings.Split(w, ":")
+	if len(bits) < 5 {
+		return 0
+	}
+	decoded, err := zlib_decodeBase64(bits[len(bits)-1])
+	if err != nil {
+		return 0
+	}
+	n := 0
+	for _, b := range decoded {
+		for i := 0; i < 8; i++ {
+			if b&(1<<uint(i)) != 0 {
+				n++
+			}
+		}
+	}
+	return n
 }
 
 // get finds the stored library item (loading if needed) or returns a
@@ -242,14 +350,30 @@ func (s *Stremio) WriteProgress(ctx context.Context, it Item) error {
 	return s.put(ctx, lib)
 }
 
+func zlib_decodeBase64(s string) ([]byte, error) {
+	raw, err := base64.StdEncoding.DecodeString(s)
+	if err != nil {
+		return nil, err
+	}
+	zr, err := zlib.NewReader(bytes.NewReader(raw))
+	if err != nil {
+		return nil, err
+	}
+	defer zr.Close()
+	return io.ReadAll(zr)
+}
+
 func firstTime(ss ...string) time.Time {
 	var best time.Time
 	for _, s := range ss {
 		if s == "" {
 			continue
 		}
-		// Stremio watched bitfields are not timestamps.
-		if strings.HasPrefix(s, "0b") || strings.ContainsAny(s, "01_") {
+		// Stremio watched bitfields are not timestamps. Match the bitfield
+		// markers explicitly ("0b...", "undefined:1:..."); RFC3339 parsing
+		// already rejects everything else. Do NOT match on digits — every
+		// real timestamp contains "0"/"1" and would be wrongly skipped.
+		if strings.HasPrefix(s, "0b") || strings.HasPrefix(s, "undefined:") {
 			continue
 		}
 		if t, err := time.Parse(time.RFC3339, s); err == nil && t.After(best) {
