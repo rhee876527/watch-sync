@@ -455,6 +455,114 @@ func TestFetchTMDBCreator(t *testing.T) {
 	}
 }
 
+func TestFetchCinemetaCapturesVideos(t *testing.T) {
+	testCinemetaServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"meta":{"id":"tt0903747","name":"Breaking Bad","type":"series",
+			"videos":[{"id":"tt0903747:1:1","season":1,"episode":1,"name":"Pilot",
+			"overview":"A high school chemistry teacher turns to a life of crime."}]}}`))
+	})
+	m, err := fetchCinemeta(context.Background(), "series", "tt0903747")
+	if err != nil {
+		t.Fatalf("fetch: %v", err)
+	}
+	if len(m.Videos) != 1 {
+		t.Fatalf("videos not captured: %+v", m.Videos)
+	}
+	v := m.Videos[0]
+	if v.Season != 1 || v.Episode != 1 || v.Title != "Pilot" || v.Overview == "" {
+		t.Fatalf("video not normalized: %+v", v)
+	}
+}
+
+func TestEpisodeSynopsisCinemetaFromCache(t *testing.T) {
+	st := mustOpen(t)
+	defer st.Close()
+	it := Item{ProviderID: "tt0903747", Type: Episode, Season: iptr(1), Episode: iptr(1)}
+	if err := st.SetMeta(itemMetaKey(it), CinMeta{ID: "tt0903747", Name: "Breaking Bad",
+		Videos: []CinVideo{{Season: 1, Episode: 1, Title: "Pilot", Overview: "Walt turns to cooking meth."}}}); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	title, syn, ok := episodeSynopsisCinemeta(st, it)
+	if !ok || title != "Pilot" || syn == "" {
+		t.Fatalf("got ok=%v title=%q syn=%q", ok, title, syn)
+	}
+	// An episode absent from the Videos map falls through.
+	if _, _, ok := episodeSynopsisCinemeta(st, Item{ProviderID: "tt0903747", Type: Episode, Season: iptr(9), Episode: iptr(9)}); ok {
+		t.Fatal("expected miss for unknown episode")
+	}
+}
+
+func TestResolveEpisodeSynopsisCinemetaAfterTVmazeMiss(t *testing.T) {
+	it := Item{ProviderID: "tt0903747", Type: Episode, Season: iptr(1), Episode: iptr(2)}
+	// The blob is already loaded (the detail path passes it in); its Videos
+	// map answers the common case with no network at all.
+	m := CinMeta{ID: "tt0903747", Name: "Breaking Bad",
+		Videos: []CinVideo{{Season: 1, Episode: 2, Title: "Cat's in the Bag...", Overview: "Walt and Jesse clean up."}}}
+	var tvhits int
+	testTVmazeServer(t, func(w http.ResponseWriter, r *http.Request) { tvhits++ })
+	var tmdbHits int
+	testTMDBServer(t, func(w http.ResponseWriter, r *http.Request) {
+		tmdbHits++
+		http.Error(w, "down", 500)
+	})
+	title, syn, ok := resolveEpisodeSynopsis(context.Background(), it, m, nil)
+	if !ok || title != "Cat's in the Bag..." || syn == "" {
+		t.Fatalf("got ok=%v title=%q", ok, title)
+	}
+	if tvhits != 0 || tmdbHits != 0 {
+		t.Fatalf("cached cinemeta must satisfy with zero network, tv=%d tmdb=%d", tvhits, tmdbHits)
+	}
+}
+
+func TestResolveEpisodeSynopsisFallsThroughToTVmaze(t *testing.T) {
+	// The loaded Cinemeta blob has no Videos for this episode → the chain
+	// moves on to tvmaze.
+	it := Item{ProviderID: "tt0903747", Type: Episode, Season: iptr(1), Episode: iptr(1)}
+	m := CinMeta{ID: "tt0903747", Name: "Breaking Bad"}
+	testTVmazeServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/lookup/shows":
+			_, _ = w.Write([]byte(`{"id":169,"name":"Breaking Bad"}`))
+		case r.URL.Path == "/shows/169/episodebynumber":
+			if r.URL.Query().Get("season") != "1" || r.URL.Query().Get("number") != "1" {
+				t.Errorf("episodebynumber query wrong: %v", r.URL.Query())
+			}
+			_, _ = w.Write([]byte(`{"name":"Pilot","summary":"<p>Walter White turns to a life of crime.</p>"}`))
+		default:
+			http.Error(w, "not found", 404)
+		}
+	})
+	title, syn, ok := resolveEpisodeSynopsis(context.Background(), it, m, nil)
+	if !ok || title != "Pilot" || syn != "Walter White turns to a life of crime." {
+		t.Fatalf("got ok=%v title=%q syn=%q", ok, title, syn)
+	}
+}
+
+func TestResolveEpisodeSynopsisFallsThroughToTMDB(t *testing.T) {
+	it := Item{ProviderID: "tt0903747", Type: Episode, Season: iptr(1), Episode: iptr(1)}
+	testTVmazeServer(t, func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "down", 500)
+	})
+	testTMDBServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/find/tt0903747":
+			_, _ = w.Write([]byte(`{"tv_results":[{"id":1418,"name":"Breaking Bad"}],"movie_results":[]}`))
+		case r.URL.Path == "/tv/1418/season/1/episode/1":
+			_, _ = w.Write([]byte(`{"name":"Pilot","overview":"Walt enters the drug trade."}`))
+		default:
+			t.Errorf("unexpected path %q", r.URL.Path)
+			http.Error(w, "not found", 404)
+		}
+	})
+	title, syn, ok := resolveEpisodeSynopsis(context.Background(), it, CinMeta{ID: "tt0903747", Name: "Breaking Bad"}, nil)
+	if !ok || title != "Pilot" || syn != "Walt enters the drug trade." {
+		t.Fatalf("got ok=%v title=%q syn=%q", ok, title, syn)
+	}
+}
+
 func TestFetchCinemetaArrayForm(t *testing.T) {
 	testCinemetaServer(t, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")

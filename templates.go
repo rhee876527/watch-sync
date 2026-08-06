@@ -57,7 +57,7 @@ const fragTemplates = `
   <tr class="clickable ep" data-show="$open['{{$pid}}']" data-on:click="$detail = true; if ($detailLoaded !== '{{.Key}}') { $detailLoaded = '{{.Key}}'; $detailLoading = true; @get('/partials/detail?key=' + encodeURIComponent('{{.Key}}')); } else { @get('/partials/live?key=' + encodeURIComponent('{{.Key}}')); }">
     <td><span class="poster"></span></td>
     <td>
-      <div class="item-title{{if not .Watched}} dim{{end}}">{{if .Season}}S{{.Season}}E{{.Episode}}{{end}}</div>
+      <div class="item-title{{if not .Watched}} dim{{end}}">{{if .Season}}S{{.Season}}E{{.Episode}}{{end}}{{if and .Season .Title}} · {{.Title}}{{end}}</div>
     </td>
     <td>episode</td>
     <td>{{srcCell .InJellyfin}}</td>
@@ -114,13 +114,19 @@ const fragTemplates = `
       </div>
     </div>
   </div>
-  {{if .HasMeta}}
-    {{if .Meta.Description}}<p class="meta-desc">{{.Meta.Description}}</p>{{end}}
-    {{if .Meta.Cast}}<p class="meta-line"><strong>Cast:</strong> {{join .Meta.Cast ", "}}</p>{{end}}
-    {{if .Meta.Director}}<p class="meta-line"><strong>Director:</strong> {{join .Meta.Director ", "}}</p>{{end}}
-    {{if .Meta.Creator}}<p class="meta-line"><strong>Created by:</strong> {{join .Meta.Creator ", "}}</p>{{end}}
+  {{if .HasEpisodeSynopsis}}
+    <p class="meta-kicker">Episode{{if and .Row.Season .Row.Episode}} · S{{.Row.Season}}E{{.Row.Episode}}{{end}}</p>
+    <h3 class="ep-title">{{if .EpisodeTitle}}{{.EpisodeTitle}}{{else}}Episode{{end}}</h3>
+    <p class="meta-desc">{{.EpisodeSynopsis}}</p>
   {{else}}
-    <p class="meta-desc muted">Metadata unavailable (Cinemeta unreachable or not found).</p>
+    {{if .HasMeta}}
+      {{if .Meta.Description}}<p class="meta-desc">{{.Meta.Description}}</p>{{end}}
+      {{if .Meta.Cast}}<p class="meta-line"><strong>Cast:</strong> {{join .Meta.Cast ", "}}</p>{{end}}
+      {{if .Meta.Director}}<p class="meta-line"><strong>Director:</strong> {{join .Meta.Director ", "}}</p>{{end}}
+      {{if .Meta.Creator}}<p class="meta-line"><strong>Created by:</strong> {{join .Meta.Creator ", "}}</p>{{end}}
+    {{else}}
+      <p class="meta-desc muted">Metadata unavailable (Cinemeta unreachable or not found).</p>
+    {{end}}
   {{end}}
   {{template "detailSync" .}}
   <div class="row" style="margin-top:1rem">

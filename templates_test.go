@@ -83,6 +83,50 @@ func TestItemsGroupRow(t *testing.T) {
 	}
 }
 
+func TestItemsGroupEpisodeTitle(t *testing.T) {
+	rep := libraryRowFor(Item{ProviderID: "tt0903747", Type: Episode, Title: "Breaking Bad"})
+	named := libraryRowFor(Item{ProviderID: "tt0903747", Type: Episode, Title: "Pilot", Season: iptr(1), Episode: iptr(1)})
+	// A miss clears the episode's Title (done by the items handler's
+	// enrichment), so the row falls back to just "SxEy", never the show title.
+	unnamed := libraryRowFor(Item{ProviderID: "tt0903747", Type: Episode, Season: iptr(1), Episode: iptr(2)})
+	frag := renderFrag(t, "items", itemsData{Rows: []displayRow{
+		{Row: rep, IsGroup: true, Count: 2, Episodes: []LibraryRow{named, unnamed}},
+	}})
+	if !strings.Contains(frag, "S1E1 · Pilot") {
+		t.Fatalf("expected titled episode in mini-row, got:\n%s", frag)
+	}
+	if strings.Contains(frag, "S1E2 · Breaking Bad") {
+		t.Fatalf("untitled episode must not show the show title, got:\n%s", frag)
+	}
+}
+
+func TestDetailEpisodeSynopsis(t *testing.T) {
+	it := Item{ProviderID: "tt0903747", Type: Episode, Season: iptr(5), Episode: iptr(2), Title: "Breaking Bad"}
+	frag := renderFrag(t, "detail", detailData{
+		Row: libraryRowFor(it), Meta: CinMeta{Type: "series", Name: "Breaking Bad"}, HasMeta: true,
+		EpisodeTitle: "Lamb", EpisodeSynopsis: "Five years later, Walt is on the run.", HasEpisodeSynopsis: true,
+	})
+	if !strings.Contains(frag, "S5E2") {
+		t.Fatalf("expected episode kicker S5E2, got:\n%s", frag)
+	}
+	if !strings.Contains(frag, `<h3 class="ep-title">Lamb</h3>`) {
+		t.Fatalf("expected episode title, got:\n%s", frag)
+	}
+	if !strings.Contains(frag, `<p class="meta-desc">Five years later, Walt is on the run.</p>`) {
+		t.Fatalf("expected episode synopsis, got:\n%s", frag)
+	}
+	// Without an episode synopsis the modal falls back to the series description.
+	frag = renderFrag(t, "detail", detailData{
+		Row: libraryRowFor(it), Meta: CinMeta{Description: "A chemistry teacher turns to crime."}, HasMeta: true,
+	})
+	if !strings.Contains(frag, "A chemistry teacher turns to crime.") {
+		t.Fatalf("expected series description fallback, got:\n%s", frag)
+	}
+	if strings.Contains(frag, "ep-title") {
+		t.Fatalf("did not expect episode title block without a synopsis, got:\n%s", frag)
+	}
+}
+
 func TestItemsGroupDetailKicker(t *testing.T) {
 	it := Item{ProviderID: "tt0903747", Type: Episode, Season: iptr(1), Episode: iptr(1), Title: "Breaking Bad"}
 	meta := CinMeta{Type: "series", Name: "Breaking Bad"}

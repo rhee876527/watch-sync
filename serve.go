@@ -41,6 +41,18 @@ func mustSub(fsys fs.FS, dir string) fs.FS {
 	return sub
 }
 
+// jellyfinClient returns the configured Jellyfin client (nil when not wired up
+// or running under a fake service, e.g. -dev demo mode). It backs the
+// episode-synopsis chain's server-side Overview lookup.
+func (s *Server) jellyfinClient() *Jellyfin {
+	c, ok := s.eng.Client("jellyfin")
+	if !ok {
+		return nil
+	}
+	jf, _ := c.(*Jellyfin)
+	return jf
+}
+
 type Server struct {
 	store *Store
 	eng   *Engine
@@ -342,6 +354,12 @@ type detailData struct {
 	IsGroup      bool
 	GroupCount   int
 	GroupWatched int
+	// EpisodeTitle/Synopsis carry the resolved single-episode title and its
+	// own synopsis (metadata.go resolveEpisodeSynopsis). HasEpisodeSynopsis
+	// gates the episode-first description block in the detail modal.
+	EpisodeTitle       string
+	EpisodeSynopsis    string
+	HasEpisodeSynopsis bool
 }
 
 // autoSyncLoop runs eng.Run every `interval` seconds when the setting is > 0
@@ -470,6 +488,18 @@ func (s *Server) partialItems(w http.ResponseWriter, r *http.Request) {
 			display[i].Row.Year = m.ReleaseInfo
 			display[i].Row.Genres = strings.Join(m.Genres, " · ")
 			display[i].Row.Rating = m.ImdbRating
+			// The group's mini-rows get each episode's own title from the
+			// cached Cinemeta Videos map (same key, no extra requests). A
+			// miss clears the title so the row falls back to just "SxEy".
+			if display[i].IsGroup {
+				for j := range display[i].Episodes {
+					e := &display[i].Episodes[j]
+					if e.Season == nil || e.Episode == nil {
+						continue
+					}
+					e.Title = cinemetaEpisodeTitle(m, *e.Season, *e.Episode)
+				}
+			}
 		}
 		// Prefer the shorter-TTL rating cache when present; the static
 		// blob's embedded rating is only a fallback.
@@ -568,6 +598,16 @@ func (s *Server) partialDetail(w http.ResponseWriter, r *http.Request) {
 	sanitizeMeta(&meta)
 	data.Meta = meta
 	data.HasMeta = err == nil && meta.Name != ""
+	// Resolve the single-episode's own title + synopsis for the detail modal
+	// only when this is an episode card (not the group summary). The already-
+	// cached Cinemeta blob (meta) is consulted first — no network in the
+	// common case — with the other providers only as fallbacks for episodes
+	// Cinemeta doesn't list.
+	if data.Row.Type == Episode && !data.IsGroup {
+		if title, syn, ok := resolveEpisodeSynopsis(ctx, data.Row.Item, meta, s.jellyfinClient()); ok {
+			data.EpisodeTitle, data.EpisodeSynopsis, data.HasEpisodeSynopsis = title, syn, true
+		}
+	}
 	frag, terr := s.render("detail", data)
 	if terr != nil {
 		http.Error(w, terr.Error(), 500)

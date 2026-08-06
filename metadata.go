@@ -79,6 +79,35 @@ type CinMeta struct {
 		Type   string `json:"type"`
 		URL    string `json:"url"`
 	} `json:"trailers"`
+	// Videos is Cinemeta's per-episode catalog for a series (its "videos[]").
+	// It rides along in the cached series blob — episodes share the series
+	// cache key — so an episode's own title/synopsis costs no extra request in
+	// the common case.
+	Videos []CinVideo `json:"videos"`
+}
+
+// CinVideo is one episode in Cinemeta's "videos" array: the per-episode title
+// and synopsis, keyed by season + episode number.
+type CinVideo struct {
+	Season   int    `json:"season"`
+	Episode  int    `json:"episode"`
+	Title    string `json:"name"`
+	Overview string `json:"overview"`
+}
+
+// normalizeCinemetaVideos decodes Cinemeta's raw "videos" array (snake_case
+// season / episode / name / overview) into CinVideo entries. A missing or
+// malformed array yields nil so callers fall through to the next provider.
+func normalizeCinemetaVideos(raw json.RawMessage) []CinVideo {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '[' {
+		return nil
+	}
+	var out []CinVideo
+	if err := json.Unmarshal(trimmed, &out); err != nil {
+		return nil
+	}
+	return out
 }
 
 // cinemetaTrailer extracts the first real trailer from Cinemeta's "trailers"
@@ -111,11 +140,13 @@ func itemMetaType(it Item) string {
 	return "series" // episodes and series share the series record
 }
 
-// itemMetaKey is the static-meta cache key. The "v2" prefix invalidates
-// entries written by pre-TMDB builds so the new fields (trailer, TMDB-backed
-// creator/director fallbacks) refetch on the first run after the upgrade.
+// itemMetaKey is the static-meta cache key. The "v3" prefix invalidates
+// entries written before the Cinemeta videos[] capture so the new per-episode
+// videos field (episode titles/synopses) refetches on the first run after the
+// upgrade — the same forward-compat pattern the "v2" bump used for the TMDB
+// fields.
 func itemMetaKey(it Item) string {
-	return "meta:v2:" + itemMetaType(it) + ":" + it.ProviderID
+	return "meta:v3:" + itemMetaType(it) + ":" + it.ProviderID
 }
 
 // fetchCinemeta GETs v3-cinemeta.strem.io/meta/{type}/{id}.json (public, no
@@ -140,18 +171,22 @@ func fetchCinemeta(ctx context.Context, mtype, id string) (CinMeta, error) {
 		return CinMeta{}, err
 	}
 	// Cinemeta's cast field varies in shape: plain strings on the live API,
-	// and {name} objects in some mirrors, so both are accepted.
+	// and {name} objects in some mirrors, so both are accepted. The videos[]
+	// catalog is also captured raw here (shadowing CinMeta.Videos) so it can be
+	// decoded and normalized into CinVideo after the shaped decode.
 	type castMeta struct {
 		CinMeta
-		Cast json.RawMessage `json:"cast"`
+		Cast   json.RawMessage `json:"cast"`
+		Videos json.RawMessage `json:"videos"`
 	}
-	apply := func(cm castMeta) (CinMeta, error) {
+	apply := func(cm *castMeta) (CinMeta, error) {
 		if cm.ID == "" && cm.Name == "" {
 			return CinMeta{}, errors.New("cinemeta: empty meta")
 		}
 		m := cm.CinMeta
 		m.Cast = flattenCinemetaCast(cm.Cast)
 		m.TrailerURL = cinemetaTrailer(m.Trailers)
+		m.Videos = normalizeCinemetaVideos(cm.Videos)
 		return m, nil
 	}
 	trimmed := bytes.TrimSpace(raw.Meta)
@@ -163,13 +198,13 @@ func fetchCinemeta(ctx context.Context, mtype, id string) (CinMeta, error) {
 		if len(arr) == 0 {
 			return CinMeta{}, errors.New("cinemeta: empty meta")
 		}
-		return apply(arr[0])
+		return apply(&arr[0])
 	}
 	var cm castMeta
 	if err := json.Unmarshal(trimmed, &cm); err != nil {
 		return CinMeta{}, err
 	}
-	return apply(cm)
+	return apply(&cm)
 }
 
 // cachedMeta returns metadata for an item. Static details (description, cast,
@@ -266,6 +301,149 @@ func fetchMetadata(ctx context.Context, it Item) (CinMeta, error) {
 		enrichTMDB(ctx, it.ProviderID, &m)
 	}
 	return m, nil
+}
+
+// resolveEpisodeSynopsis resolves one episode's own title and synopsis. The
+// series' Cinemeta blob (m) — already loaded and cached by cachedMeta before
+// the detail renders — is consulted first: its Videos map is the only source
+// that costs no network, so the common case resolves instantly. Only when it
+// lacks the exact episode does the chain fall through to jellyfin (warm index
+// only, never a full load) → tvmaze → tmdb.
+func resolveEpisodeSynopsis(ctx context.Context, it Item, m CinMeta, jf *Jellyfin) (title, overview string, ok bool) {
+	if t, o, found := episodeSynopsisFromMeta(m, it); found && o != "" {
+		return t, o, true
+	}
+	if jf != nil {
+		if t, o, found := episodeSynopsisJellyfin(ctx, jf, it); found && o != "" {
+			return t, o, true
+		}
+	}
+	if t, o, found := episodeSynopsisTVmaze(ctx, it.ProviderID, it.Season, it.Episode); found && o != "" {
+		return t, o, true
+	}
+	if t, o, found := episodeSynopsisTMDB(ctx, it.ProviderID, it.Season, it.Episode); found && o != "" {
+		return t, o, true
+	}
+	return "", "", false
+}
+
+// episodeSynopsisFromMeta looks an episode up in an already-loaded Cinemeta
+// blob's Videos map. Pure map scan, no network, no store read.
+func episodeSynopsisFromMeta(m CinMeta, it Item) (string, string, bool) {
+	if it.Season == nil || it.Episode == nil {
+		return "", "", false
+	}
+	for _, v := range m.Videos {
+		if v.Season == *it.Season && v.Episode == *it.Episode {
+			return v.Title, v.Overview, true
+		}
+	}
+	return "", "", false
+}
+
+// episodeSynopsisJellyfin reads the episode's Overview straight from the
+// server (episode items expose it). It only serves from an already-warm index:
+// building the index on a single detail click means a full paginated library
+// pull, which is never worth one synopsis, so a cold index falls through.
+func episodeSynopsisJellyfin(ctx context.Context, jf *Jellyfin, it Item) (string, string, bool) {
+	if it.Season == nil || it.Episode == nil {
+		return "", "", false
+	}
+	if jf.idx == nil || jf.UserID == "" {
+		return "", "", false
+	}
+	v, ok := jf.idx[it.Key()]
+	if !ok {
+		return "", "", false
+	}
+	var ep struct {
+		Name     string `json:"Name"`
+		Overview string `json:"Overview"`
+	}
+	if _, err := jf.do(ctx, http.MethodGet, "/Users/"+jf.UserID+"/Items/"+v.id+"?Fields=Overview", &ep); err != nil {
+		return "", "", false
+	}
+	return ep.Name, strings.TrimSpace(ep.Overview), true
+}
+
+// episodeSynopsisTVmaze looks a single episode up via /shows/{id}/episodebynumber.
+func episodeSynopsisTVmaze(ctx context.Context, imdbID string, season, episode *int) (string, string, bool) {
+	if season == nil || episode == nil {
+		return "", "", false
+	}
+	show, err := tvmazeLookup(ctx, imdbID)
+	if err != nil {
+		return "", "", false
+	}
+	u := fmt.Sprintf("%s/shows/%d/episodebynumber?season=%d&number=%d", tvmazeAPI, show.ID, *season, *episode)
+	resp, err := doWithRetry(ctx, newClient(15*time.Second), RetryConfig{Min: 2 * time.Second}, func() (*http.Request, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("User-Agent", userAgent)
+		return req, nil
+	})
+	if err != nil {
+		return "", "", false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", "", false
+	}
+	var ep struct {
+		Name    string `json:"name"`
+		Summary string `json:"summary"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&ep); err != nil {
+		return "", "", false
+	}
+	return ep.Name, stripHTML(ep.Summary), true
+}
+
+// episodeSynopsisCinemeta reads an episode's title/synopsis from the cached
+// series blob's Videos map. Used where only the store is at hand; the detail
+// modal prefers episodeSynopsisFromMeta on the already-loaded blob.
+func episodeSynopsisCinemeta(st *Store, it Item) (string, string, bool) {
+	m, _, ok, _ := st.GetMeta(itemMetaKey(it))
+	if !ok {
+		return "", "", false
+	}
+	return episodeSynopsisFromMeta(m, it)
+}
+
+// cinemetaEpisodeTitle looks up one episode's title from a series' cached
+// Cinemeta Videos map, for the collapsible group's mini-rows.
+func cinemetaEpisodeTitle(m CinMeta, season, episode int) string {
+	for _, v := range m.Videos {
+		if v.Season == season && v.Episode == episode {
+			return v.Title
+		}
+	}
+	return ""
+}
+
+// episodeSynopsisTMDB reads /tv/{id}/season/{s}/episode/{e} for its overview.
+func episodeSynopsisTMDB(ctx context.Context, imdbID string, season, episode *int) (string, string, bool) {
+	if season == nil || episode == nil {
+		return "", "", false
+	}
+	f, err := tmdbFind(ctx, imdbID)
+	if err != nil || f.Kind != "series" {
+		return "", "", false
+	}
+	b, err := tmdbGet(ctx, fmt.Sprintf("/tv/%d/season/%d/episode/%d", f.ID, *season, *episode))
+	if err != nil {
+		return "", "", false
+	}
+	var ep struct {
+		Name     string `json:"name"`
+		Overview string `json:"overview"`
+	}
+	if err := json.Unmarshal(b, &ep); err != nil {
+		return "", "", false
+	}
+	return ep.Name, strings.TrimSpace(ep.Overview), true
 }
 
 // agregarrMaxIDs is the API's documented cap on IMDb ids per request

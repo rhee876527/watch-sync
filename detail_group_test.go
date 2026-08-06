@@ -56,7 +56,7 @@ func TestDetailProviderPath(t *testing.T) {
 		t.Fatalf("group aggregate wrong: IsGroup=%v count=%d watched=%d", data.IsGroup, data.GroupCount, data.GroupWatched)
 	}
 	// The shared series metadata key is unchanged by the group path.
-	if key := itemMetaKey(data.Row.Item); key != "meta:v2:series:tt0903747" {
+	if key := itemMetaKey(data.Row.Item); key != "meta:v3:series:tt0903747" {
 		t.Fatalf("group meta key=%q, want the shared series key", key)
 	}
 }
