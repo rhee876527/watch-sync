@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"time"
@@ -13,6 +14,11 @@ type Engine struct {
 	Store  *Store
 	Client func(name string) (Service, bool)
 }
+
+// ErrNotInLibrary marks a push that "failed" only because the item is absent
+// from the target library. It is treated as an optimistic success (synced,
+// never retried) rather than a real failure.
+var ErrNotInLibrary = errors.New("item not in library")
 
 type RunResult struct {
 	StartedAt  time.Time
@@ -116,6 +122,15 @@ func (e *Engine) pushTarget(ctx context.Context, target Service, kind string, dr
 
 		// Session guard for progress writes is a client concern for now.
 		if err := e.write(ctx, target, it); err != nil {
+			if errors.Is(err, ErrNotInLibrary) {
+				// Optimistic: item absent from the target library — mark
+				// synced, never retry, count as skipped, stay silent.
+				res.Skipped++
+				r := okRow(key, name, it, kind, prev)
+				r.LastResolution = "absent"
+				_ = e.Store.UpsertSynced(r)
+				continue
+			}
 			res.Failed++
 			_ = e.Store.UpsertSynced(failRow(key, name, it, prev, err))
 			res.Lines = append(res.Lines, fmt.Sprintf("✗ %s %s: %v", name, it.Title, err))

@@ -284,7 +284,7 @@ func (j *Jellyfin) find(ctx context.Context, it Item) (string, bool) {
 func (j *Jellyfin) MarkWatched(ctx context.Context, it Item) error {
 	id, ok := j.find(ctx, it)
 	if !ok {
-		return fmt.Errorf("item not in Jellyfin library")
+		return ErrNotInLibrary
 	}
 	_, err := j.do(ctx, http.MethodPost, "/Users/"+j.UserID+"/PlayedItems/"+id, nil)
 	return err
@@ -293,7 +293,7 @@ func (j *Jellyfin) MarkWatched(ctx context.Context, it Item) error {
 func (j *Jellyfin) WriteProgress(ctx context.Context, it Item) error {
 	id, ok := j.find(ctx, it)
 	if !ok {
-		return fmt.Errorf("item not in Jellyfin library")
+		return ErrNotInLibrary
 	}
 	if j.playing[id] {
 		return fmt.Errorf("item is playing in an active Jellyfin session")

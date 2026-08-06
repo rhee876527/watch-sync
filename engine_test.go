@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 )
@@ -19,6 +20,14 @@ func (f *fakeSvc) Pull(ctx context.Context) ([]Item, error) {
 func (f *fakeSvc) MarkWatched(ctx context.Context, it Item) error { return nil }
 func (f *fakeSvc) WriteProgress(ctx context.Context, it Item) error {
 	return nil
+}
+
+// absentSvc simulates a target whose library lacks every item being pushed.
+type absentSvc struct{ fakeSvc }
+
+func (a *absentSvc) MarkWatched(ctx context.Context, it Item) error { return ErrNotInLibrary }
+func (a *absentSvc) WriteProgress(ctx context.Context, it Item) error {
+	return ErrNotInLibrary
 }
 
 func testEngine(t *testing.T) (*Engine, map[string]*fakeSvc) {
@@ -122,6 +131,56 @@ func TestRunPushesAfterChange(t *testing.T) {
 	}
 	if *row.SrcWatched != 1 {
 		t.Fatalf("baseline updated src_watched=%d, want 1", *row.SrcWatched)
+	}
+}
+
+func TestRunTreatsNotInLibraryAsOptimisticSkip(t *testing.T) {
+	eng, fakes := testEngine(t)
+	// Only jellyfin's service exists; its library lacks the items, so any
+	// push to it resolves to ErrNotInLibrary and is optimistically skipped.
+	eng.Client = func(name string) (Service, bool) {
+		if name == "jellyfin" {
+			return &absentSvc{fakeSvc{name: "jellyfin", items: fakes["jellyfin"].items}}, true
+		}
+		return nil, false
+	}
+
+	// First run records a baseline; then the movie moves later, which
+	// triggers a push the second run — optimistically skipped, not failed.
+	eng.Run(context.Background(), false)
+	fakes["jellyfin"].items[0].WatchedAt = mustT(t, "2026-01-02T00:00:00Z")
+	fakes["jellyfin"].items[0].LastPlayedAt = mustT(t, "2026-01-02T00:00:00Z")
+	res := eng.Run(context.Background(), false)
+
+	if res.Failed != 0 {
+		t.Fatalf("failed=%d, want 0", res.Failed)
+	}
+	if res.Pushed != 0 {
+		t.Fatalf("pushed=%d, want 0 (optimistic skip)", res.Pushed)
+	}
+	if res.Skipped == 0 {
+		t.Fatalf("skipped=%d, want > 0", res.Skipped)
+	}
+	for _, l := range res.Lines {
+		if strings.HasPrefix(l, "✗") {
+			t.Fatalf("optimistic skip must be silent, got line: %q", l)
+		}
+	}
+
+	// Ledger records the skip as an optimistic resolution, never retried.
+	ledger, err := eng.Store.SyncedKeys("jellyfin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	row := ledger["jellyfin:movie:tt1234567"]
+	if row.LastResolution != "absent" {
+		t.Fatalf("resolution=%q, want absent", row.LastResolution)
+	}
+	if row.LastError != "" {
+		t.Fatalf("LastError=%q, want empty", row.LastError)
+	}
+	if row.Retries != 0 {
+		t.Fatalf("retries=%d, want 0", row.Retries)
 	}
 }
 

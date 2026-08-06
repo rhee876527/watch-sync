@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -34,7 +35,7 @@ CREATE TABLE IF NOT EXISTS synced_items (
   src_position_ms   INTEGER,
   stremio_watched_bf TEXT,
   order_fp          TEXT,
-  last_resolution   TEXT CHECK (last_resolution IN ('source','target','none')),
+  last_resolution   TEXT CHECK (last_resolution IN ('source','target','none','absent')),
   resolved_at       TEXT,
   retries           INTEGER NOT NULL DEFAULT 0,
   last_error        TEXT,
@@ -102,7 +103,73 @@ func OpenStore(path string) (*Store, error) {
 	// whatever the old 24h metadata table held (treated as static meta).
 	_, _ = db.Exec(`INSERT OR IGNORE INTO cache(kind, cache_key, payload, fetched_at)
 		SELECT 'meta', meta_key, payload, fetched_at FROM metadata`)
-	return &Store{db: db}, nil
+	st := &Store{db: db}
+	if err := st.migrateAbsentResolution(); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("migrate absent resolution: %w", err)
+	}
+	return st, nil
+}
+
+const syncedItemsNewDDL = `CREATE TABLE synced_items_new (
+	  sync_key          TEXT PRIMARY KEY,
+	  target            TEXT NOT NULL,
+	  provider_id       TEXT NOT NULL,
+	  media_type        TEXT NOT NULL CHECK (media_type IN ('movie','series','episode')),
+	  season            INTEGER,
+	  episode           INTEGER,
+	  push_kind         TEXT NOT NULL DEFAULT 'sync'
+	                    CHECK (push_kind IN ('sync','force_monotonic','mirror')),
+	  last_push_at      TEXT,
+	  src_watched       INTEGER,
+	  src_played_at     TEXT,
+	  src_position_ms   INTEGER,
+	  stremio_watched_bf TEXT,
+	  order_fp          TEXT,
+	  last_resolution   TEXT CHECK (last_resolution IN ('source','target','none','absent')),
+	  resolved_at       TEXT,
+	  retries           INTEGER NOT NULL DEFAULT 0,
+	  last_error        TEXT,
+	  created_at        TEXT NOT NULL,
+	  updated_at        TEXT NOT NULL
+	) STRICT;`
+
+// migrateAbsentResolution widens the last_resolution CHECK on an existing DB
+// (created before 'absent' existed) by rebuilding synced_items. Fresh DBs get
+// the new constraint directly from schemaDDL and this is a no-op.
+func (s *Store) migrateAbsentResolution() error {
+	var def string
+	if err := s.db.QueryRow(`SELECT sql FROM sqlite_master WHERE type='table' AND name='synced_items'`).Scan(&def); err != nil {
+		return nil // no table yet — schemaDDL creates it with the new CHECK
+	}
+	if strings.Contains(def, "'absent'") {
+		return nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	steps := []string{
+		syncedItemsNewDDL,
+		`INSERT INTO synced_items_new(sync_key, target, provider_id, media_type, season, episode,
+		    push_kind, last_push_at, src_watched, src_played_at, src_position_ms,
+		    stremio_watched_bf, order_fp, last_resolution, resolved_at, retries,
+		    last_error, created_at, updated_at)
+		  SELECT sync_key, target, provider_id, media_type, season, episode,
+		    push_kind, last_push_at, src_watched, src_played_at, src_position_ms,
+		    stremio_watched_bf, order_fp, last_resolution, resolved_at, retries,
+		    last_error, created_at, updated_at FROM synced_items`,
+		`DROP TABLE synced_items`,
+		`ALTER TABLE synced_items_new RENAME TO synced_items`,
+		`CREATE INDEX IF NOT EXISTS idx_synced_target ON synced_items(target)`,
+	}
+	for _, q := range steps {
+		if _, err := tx.Exec(q); err != nil {
+			tx.Rollback()
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 func (s *Store) Close() error { return s.db.Close() }
@@ -276,7 +343,7 @@ func (s *Store) ListLibrary(status, mtype, query string) ([]LibraryRow, error) {
 		case "synced":
 			conds = append(conds, `EXISTS (SELECT 1 FROM synced_items s WHERE `+match+` AND s.last_resolution = 'source')`)
 		case "skipped":
-			conds = append(conds, `EXISTS (SELECT 1 FROM synced_items s WHERE `+match+` AND s.last_resolution IN ('target','none'))`)
+			conds = append(conds, `EXISTS (SELECT 1 FROM synced_items s WHERE `+match+` AND s.last_resolution IN ('target','none','absent'))`)
 		}
 	}
 	if len(conds) > 0 {

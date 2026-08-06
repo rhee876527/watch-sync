@@ -65,6 +65,17 @@ func (f *flexBool) UnmarshalJSON(b []byte) error {
 	return nil
 }
 
+// MarshalJSON emits flaggedWatched as the number the Stremio datastorePut
+// schema requires (0/1). Writing a JSON boolean makes the server's typed
+// unmarshal fail with "JSON unmarshal err"/HTTP 400 and the whole put is
+// rejected (see the live datastore, which also stores it as a number).
+func (f flexBool) MarshalJSON() ([]byte, error) {
+	if f {
+		return []byte("1"), nil
+	}
+	return []byte("0"), nil
+}
+
 func (s *Stremio) Name() string { return "stremio" }
 func (s *Stremio) Configured() bool {
 	return s.AuthKey != ""
@@ -284,7 +295,7 @@ func (s *Stremio) get(ctx context.Context, it Item) (*stLibItem, error) {
 	}
 	lib, ok := s.lib[it.ProviderID]
 	if !ok {
-		return nil, fmt.Errorf("item not in Stremio library")
+		return nil, ErrNotInLibrary
 	}
 	return lib, nil
 }
