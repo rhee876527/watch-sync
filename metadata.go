@@ -86,13 +86,14 @@ type CinMeta struct {
 	Videos []CinVideo `json:"videos"`
 }
 
-// CinVideo is one episode in Cinemeta's "videos" array: the per-episode title
-// and synopsis, keyed by season + episode number.
+// CinVideo is one episode in Cinemeta's "videos" array: the per-episode title,
+// synopsis, air date, keyed by season + episode number.
 type CinVideo struct {
 	Season   int    `json:"season"`
 	Episode  int    `json:"episode"`
 	Title    string `json:"name"`
 	Overview string `json:"overview"`
+	Aired    string `json:"released"`
 }
 
 // normalizeCinemetaVideos decodes Cinemeta's raw "videos" array (snake_case
@@ -303,30 +304,30 @@ func fetchMetadata(ctx context.Context, it Item) (CinMeta, error) {
 }
 
 // resolveEpisodeSynopsis resolves one episode's own title and synopsis (and,
-// when a provider exposes it, runtime). The series' Cinemeta blob (m) —
-// already loaded and cached by cachedMeta before the detail renders — is
-// consulted first: its Videos map is the only source that costs no network, so
-// the common case resolves instantly. Only when it lacks the exact episode
-// does the chain fall through to jellyfin (warm index only, never a full load)
-// → tvmaze → tmdb.
-func resolveEpisodeSynopsis(ctx context.Context, it Item, m CinMeta, jf *Jellyfin) (title, overview, runtime string, ok bool) {
-	if t, o, found := episodeSynopsisFromMeta(m, it); found && o != "" {
+// when a provider exposes them, runtime and air date). The series' Cinemeta
+// blob (m) — already loaded and cached by cachedMeta before the detail renders
+// — is consulted first: its Videos map is the only source that costs no
+// network, so the common case resolves instantly. Only when it lacks the exact
+// episode does the chain fall through to jellyfin (warm index only, never a
+// full load) → tvmaze → tmdb.
+func resolveEpisodeSynopsis(ctx context.Context, it Item, m CinMeta, jf *Jellyfin) (title, overview, runtime, aired string, ok bool) {
+	if t, o, a, found := episodeSynopsisFromMeta(m, it); found && o != "" {
 		// Cinemeta's Videos map is free but carries no runtime, so the
 		// runtime is filled from a provider that has it.
-		return t, o, resolveEpisodeRuntime(ctx, it, jf), true
+		return t, o, resolveEpisodeRuntime(ctx, it, jf), airedDate(a), true
 	}
 	if jf != nil {
-		if t, o, rt, found := episodeSynopsisJellyfin(ctx, jf, it); found && o != "" {
-			return t, o, rt, true
+		if t, o, rt, a, found := episodeSynopsisJellyfin(ctx, jf, it); found && o != "" {
+			return t, o, rt, a, true
 		}
 	}
-	if t, o, rt, found := episodeSynopsisTVmaze(ctx, it.ProviderID, it.Season, it.Episode); found && o != "" {
-		return t, o, rt, true
+	if t, o, rt, a, found := episodeSynopsisTVmaze(ctx, it.ProviderID, it.Season, it.Episode); found && o != "" {
+		return t, o, rt, a, true
 	}
-	if t, o, rt, found := episodeSynopsisTMDB(ctx, it.ProviderID, it.Season, it.Episode); found && o != "" {
-		return t, o, rt, true
+	if t, o, rt, a, found := episodeSynopsisTMDB(ctx, it.ProviderID, it.Season, it.Episode); found && o != "" {
+		return t, o, rt, a, true
 	}
-	return "", "", "", false
+	return "", "", "", "", false
 }
 
 // resolveEpisodeRuntime returns an episode's runtime in "Xh YYm" form (or ""
@@ -334,71 +335,89 @@ func resolveEpisodeSynopsis(ctx context.Context, it Item, m CinMeta, jf *Jellyfi
 // blob already answered the synopsis, since Cinemeta carries no runtime.
 func resolveEpisodeRuntime(ctx context.Context, it Item, jf *Jellyfin) string {
 	if jf != nil {
-		if _, _, rt, found := episodeSynopsisJellyfin(ctx, jf, it); found && rt != "" {
+		if _, _, rt, _, found := episodeSynopsisJellyfin(ctx, jf, it); found && rt != "" {
 			return rt
 		}
 	}
-	if _, _, rt, found := episodeSynopsisTVmaze(ctx, it.ProviderID, it.Season, it.Episode); found && rt != "" {
+	if _, _, rt, _, found := episodeSynopsisTVmaze(ctx, it.ProviderID, it.Season, it.Episode); found && rt != "" {
 		return rt
 	}
-	if _, _, rt, found := episodeSynopsisTMDB(ctx, it.ProviderID, it.Season, it.Episode); found && rt != "" {
+	if _, _, rt, _, found := episodeSynopsisTMDB(ctx, it.ProviderID, it.Season, it.Episode); found && rt != "" {
 		return rt
 	}
 	return ""
 }
 
+// airedDate normalizes a provider's air-date into "2006-01-02" (or returns ""
+// when unset). Sources differ: TVmaze/TMDB send "2006-01-02", while Cinemeta
+// and Jellyfin send a full RFC3339 timestamp.
+func airedDate(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	if t, err := time.Parse("2006-01-02", s); err == nil {
+		return t.Format("2006-01-02")
+	}
+	if t, err := time.Parse(time.RFC3339, s); err == nil {
+		return t.Format("2006-01-02")
+	}
+	return s
+}
+
 // episodeSynopsisFromMeta looks an episode up in an already-loaded Cinemeta
 // blob's Videos map. Pure map scan, no network, no store read.
-func episodeSynopsisFromMeta(m CinMeta, it Item) (string, string, bool) {
+func episodeSynopsisFromMeta(m CinMeta, it Item) (string, string, string, bool) {
 	if it.Season == nil || it.Episode == nil {
-		return "", "", false
+		return "", "", "", false
 	}
 	for _, v := range m.Videos {
 		if v.Season == *it.Season && v.Episode == *it.Episode {
-			return v.Title, v.Overview, true
+			return v.Title, v.Overview, v.Aired, true
 		}
 	}
-	return "", "", false
+	return "", "", "", false
 }
 
 // episodeSynopsisJellyfin reads the episode's Overview straight from the
 // server (episode items expose it). It only serves from an already-warm index:
 // building the index on a single detail click means a full paginated library
 // pull, which is never worth one synopsis, so a cold index falls through.
-func episodeSynopsisJellyfin(ctx context.Context, jf *Jellyfin, it Item) (string, string, string, bool) {
+func episodeSynopsisJellyfin(ctx context.Context, jf *Jellyfin, it Item) (string, string, string, string, bool) {
 	if it.Season == nil || it.Episode == nil {
-		return "", "", "", false
+		return "", "", "", "", false
 	}
 	if jf.idx == nil || jf.UserID == "" {
-		return "", "", "", false
+		return "", "", "", "", false
 	}
 	v, ok := jf.idx[it.Key()]
 	if !ok {
-		return "", "", "", false
+		return "", "", "", "", false
 	}
 	var ep struct {
 		Name         string `json:"Name"`
 		Overview     string `json:"Overview"`
 		RunTimeTicks *int64 `json:"RunTimeTicks"`
+		PremiereDate string `json:"PremiereDate"`
 	}
-	if _, err := jf.do(ctx, http.MethodGet, "/Users/"+jf.UserID+"/Items/"+v.id+"?Fields=Overview,RunTimeTicks", &ep); err != nil {
-		return "", "", "", false
+	if _, err := jf.do(ctx, http.MethodGet, "/Users/"+jf.UserID+"/Items/"+v.id+"?Fields=Overview,RunTimeTicks,PremiereDate", &ep); err != nil {
+		return "", "", "", "", false
 	}
 	var rt string
 	if ep.RunTimeTicks != nil {
 		rt = formatTMDBRuntime(int(*ep.RunTimeTicks / 10000 / 60000)) // 1 tick = 100ns
 	}
-	return ep.Name, strings.TrimSpace(ep.Overview), rt, true
+	return ep.Name, strings.TrimSpace(ep.Overview), rt, airedDate(ep.PremiereDate), true
 }
 
 // episodeSynopsisTVmaze looks a single episode up via /shows/{id}/episodebynumber.
-func episodeSynopsisTVmaze(ctx context.Context, imdbID string, season, episode *int) (string, string, string, bool) {
+func episodeSynopsisTVmaze(ctx context.Context, imdbID string, season, episode *int) (string, string, string, string, bool) {
 	if season == nil || episode == nil {
-		return "", "", "", false
+		return "", "", "", "", false
 	}
 	show, err := tvmazeLookup(ctx, imdbID)
 	if err != nil {
-		return "", "", "", false
+		return "", "", "", "", false
 	}
 	u := fmt.Sprintf("%s/shows/%d/episodebynumber?season=%d&number=%d", tvmazeAPI, show.ID, *season, *episode)
 	resp, err := doWithRetry(ctx, newClient(15*time.Second), RetryConfig{Min: 2 * time.Second}, func() (*http.Request, error) {
@@ -410,30 +429,31 @@ func episodeSynopsisTVmaze(ctx context.Context, imdbID string, season, episode *
 		return req, nil
 	})
 	if err != nil {
-		return "", "", "", false
+		return "", "", "", "", false
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return "", "", "", false
+		return "", "", "", "", false
 	}
 	var ep struct {
 		Name    string `json:"name"`
 		Summary string `json:"summary"`
 		Runtime int    `json:"runtime"`
+		Airdate string `json:"airdate"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&ep); err != nil {
-		return "", "", "", false
+		return "", "", "", "", false
 	}
-	return ep.Name, stripHTML(ep.Summary), formatTMDBRuntime(ep.Runtime), true
+	return ep.Name, stripHTML(ep.Summary), formatTMDBRuntime(ep.Runtime), ep.Airdate, true
 }
 
-// episodeSynopsisCinemeta reads an episode's title/synopsis from the cached
-// series blob's Videos map. Used where only the store is at hand; the detail
-// modal prefers episodeSynopsisFromMeta on the already-loaded blob.
-func episodeSynopsisCinemeta(st *Store, it Item) (string, string, bool) {
+// episodeSynopsisCinemeta reads an episode's title/synopsis/air date from the
+// cached series blob's Videos map. Used where only the store is at hand; the
+// detail modal prefers episodeSynopsisFromMeta on the already-loaded blob.
+func episodeSynopsisCinemeta(st *Store, it Item) (string, string, string, bool) {
 	m, _, ok, _ := st.GetMeta(itemMetaKey(it))
 	if !ok {
-		return "", "", false
+		return "", "", "", false
 	}
 	return episodeSynopsisFromMeta(m, it)
 }
@@ -449,29 +469,30 @@ func cinemetaEpisodeTitle(m CinMeta, season, episode int) string {
 	return ""
 }
 
-// episodeSynopsisTMDB reads /tv/{id}/season/{s}/episode/{e} for its overview
-// and runtime.
-func episodeSynopsisTMDB(ctx context.Context, imdbID string, season, episode *int) (string, string, string, bool) {
+// episodeSynopsisTMDB reads /tv/{id}/season/{s}/episode/{e} for its overview,
+// runtime and air date.
+func episodeSynopsisTMDB(ctx context.Context, imdbID string, season, episode *int) (string, string, string, string, bool) {
 	if season == nil || episode == nil {
-		return "", "", "", false
+		return "", "", "", "", false
 	}
 	f, err := tmdbFind(ctx, imdbID)
 	if err != nil || f.Kind != "series" {
-		return "", "", "", false
+		return "", "", "", "", false
 	}
 	b, err := tmdbGet(ctx, fmt.Sprintf("/tv/%d/season/%d/episode/%d", f.ID, *season, *episode))
 	if err != nil {
-		return "", "", "", false
+		return "", "", "", "", false
 	}
 	var ep struct {
 		Name     string `json:"name"`
 		Overview string `json:"overview"`
 		Runtime  int    `json:"runtime"`
+		AirDate  string `json:"air_date"`
 	}
 	if err := json.Unmarshal(b, &ep); err != nil {
-		return "", "", "", false
+		return "", "", "", "", false
 	}
-	return ep.Name, strings.TrimSpace(ep.Overview), formatTMDBRuntime(ep.Runtime), true
+	return ep.Name, strings.TrimSpace(ep.Overview), formatTMDBRuntime(ep.Runtime), ep.AirDate, true
 }
 
 // agregarrMaxIDs is the API's documented cap on IMDb ids per request

@@ -105,7 +105,7 @@ const fragTemplates = `
         {{if .Meta.ReleaseInfo}}<span class="badge">{{.Meta.ReleaseInfo}}</span>{{end}}
         <span id="detail-rating" class="badge gold">{{if .Meta.ImdbRating}}★ {{.Meta.ImdbRating}}{{end}}</span>
         {{if eq .Row.Type "movie"}}{{if .Meta.Runtime}}<span class="badge">{{.Meta.Runtime}}</span>{{end}}{{end}}
-        {{if and (eq .Row.Type "episode") (not .IsGroup)}}{{if .EpisodeRuntime}}<span class="badge">{{.EpisodeRuntime}}</span>{{end}}{{end}}
+        {{if and (eq .Row.Type "episode") (not .IsGroup)}}{{if .EpisodeRuntime}}<span class="badge">{{.EpisodeRuntime}}</span>{{end}}{{if .EpisodeAired}}<span class="badge">Aired {{.EpisodeAired}}</span>{{end}}{{end}}
         {{range .Meta.Genres}}<span class="badge">{{.}}</span>{{end}}
       </div>
       <div class="meta-links">

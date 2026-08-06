@@ -466,7 +466,8 @@ func TestFetchCinemetaCapturesVideos(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"meta":{"id":"tt0903747","name":"Breaking Bad","type":"series",
 			"videos":[{"id":"tt0903747:1:1","season":1,"episode":1,"name":"Pilot",
-			"overview":"A high school chemistry teacher turns to a life of crime."}]}}`))
+			"overview":"A high school chemistry teacher turns to a life of crime.",
+			"released":"2008-01-21T05:00:00.000Z"}]}}`))
 	})
 	m, err := fetchCinemeta(context.Background(), "series", "tt0903747")
 	if err != nil {
@@ -479,6 +480,9 @@ func TestFetchCinemetaCapturesVideos(t *testing.T) {
 	if v.Season != 1 || v.Episode != 1 || v.Title != "Pilot" || v.Overview == "" {
 		t.Fatalf("video not normalized: %+v", v)
 	}
+	if v.Aired != "2008-01-21T05:00:00.000Z" {
+		t.Fatalf("aired not captured: %+v", v)
+	}
 }
 
 func TestEpisodeSynopsisCinemetaFromCache(t *testing.T) {
@@ -489,12 +493,15 @@ func TestEpisodeSynopsisCinemetaFromCache(t *testing.T) {
 		Videos: []CinVideo{{Season: 1, Episode: 1, Title: "Pilot", Overview: "Walt turns to cooking meth."}}}); err != nil {
 		t.Fatalf("seed: %v", err)
 	}
-	title, syn, ok := episodeSynopsisCinemeta(st, it)
+	title, syn, aired, ok := episodeSynopsisCinemeta(st, it)
 	if !ok || title != "Pilot" || syn == "" {
 		t.Fatalf("got ok=%v title=%q syn=%q", ok, title, syn)
 	}
+	if aired != "" {
+		t.Fatalf("unexpected aired %q (seed has no released)", aired)
+	}
 	// An episode absent from the Videos map falls through.
-	if _, _, ok := episodeSynopsisCinemeta(st, Item{ProviderID: "tt0903747", Type: Episode, Season: iptr(9), Episode: iptr(9)}); ok {
+	if _, _, _, ok := episodeSynopsisCinemeta(st, Item{ProviderID: "tt0903747", Type: Episode, Season: iptr(9), Episode: iptr(9)}); ok {
 		t.Fatal("expected miss for unknown episode")
 	}
 }
@@ -515,12 +522,15 @@ func TestResolveEpisodeSynopsisCinemetaAfterTVmazeMiss(t *testing.T) {
 			http.Error(w, "not found", 404)
 		}
 	})
-	title, syn, rt, ok := resolveEpisodeSynopsis(context.Background(), it, m, nil)
+	title, syn, rt, aired, ok := resolveEpisodeSynopsis(context.Background(), it, m, nil)
 	if !ok || title != "Cat's in the Bag..." || syn == "" {
 		t.Fatalf("got ok=%v title=%q", ok, title)
 	}
 	if rt != "58m" {
 		t.Fatalf("cinemeta has no runtime, expected TVmaze fallback, got %q", rt)
+	}
+	if aired != "" {
+		t.Fatalf("unexpected aired %q (seed has no released)", aired)
 	}
 }
 
@@ -538,17 +548,20 @@ func TestResolveEpisodeSynopsisFallsThroughToTVmaze(t *testing.T) {
 			if r.URL.Query().Get("season") != "1" || r.URL.Query().Get("number") != "1" {
 				t.Errorf("episodebynumber query wrong: %v", r.URL.Query())
 			}
-			_, _ = w.Write([]byte(`{"name":"Pilot","summary":"<p>Walter White turns to a life of crime.</p>","runtime":58}`))
+			_, _ = w.Write([]byte(`{"name":"Pilot","summary":"<p>Walter White turns to a life of crime.</p>","runtime":58,"airdate":"2008-01-20"}`))
 		default:
 			http.Error(w, "not found", 404)
 		}
 	})
-	title, syn, rt, ok := resolveEpisodeSynopsis(context.Background(), it, m, nil)
+	title, syn, rt, aired, ok := resolveEpisodeSynopsis(context.Background(), it, m, nil)
 	if !ok || title != "Pilot" || syn != "Walter White turns to a life of crime." {
 		t.Fatalf("got ok=%v title=%q syn=%q", ok, title, syn)
 	}
 	if rt != "58m" {
 		t.Fatalf("got runtime %q, want 58m", rt)
+	}
+	if aired != "2008-01-20" {
+		t.Fatalf("got aired %q, want 2008-01-20", aired)
 	}
 }
 
@@ -563,18 +576,36 @@ func TestResolveEpisodeSynopsisFallsThroughToTMDB(t *testing.T) {
 		case r.URL.Path == "/find/tt0903747":
 			_, _ = w.Write([]byte(`{"tv_results":[{"id":1418,"name":"Breaking Bad"}],"movie_results":[]}`))
 		case r.URL.Path == "/tv/1418/season/1/episode/1":
-			_, _ = w.Write([]byte(`{"name":"Pilot","overview":"Walt enters the drug trade.","runtime":60}`))
+			_, _ = w.Write([]byte(`{"name":"Pilot","overview":"Walt enters the drug trade.","runtime":60,"air_date":"2008-01-20"}`))
 		default:
 			t.Errorf("unexpected path %q", r.URL.Path)
 			http.Error(w, "not found", 404)
 		}
 	})
-	title, syn, rt, ok := resolveEpisodeSynopsis(context.Background(), it, CinMeta{ID: "tt0903747", Name: "Breaking Bad"}, nil)
+	title, syn, rt, aired, ok := resolveEpisodeSynopsis(context.Background(), it, CinMeta{ID: "tt0903747", Name: "Breaking Bad"}, nil)
 	if !ok || title != "Pilot" || syn != "Walt enters the drug trade." {
 		t.Fatalf("got ok=%v title=%q syn=%q", ok, title, syn)
 	}
 	if rt != "1h" {
 		t.Fatalf("got runtime %q, want 1h", rt)
+	}
+	if aired != "2008-01-20" {
+		t.Fatalf("got aired %q, want 2008-01-20", aired)
+	}
+}
+
+func TestAiredDate(t *testing.T) {
+	cases := []struct{ in, want string }{
+		{"2008-01-20", "2008-01-20"},                       // TVmaze/TMDB plain date
+		{"2008-01-21T05:00:00.000Z", "2008-01-21"},         // Cinemeta/Jellyfin RFC3339 (UTC)
+		{"", ""},                                           // unset
+		{"  2008-01-20  ", "2008-01-20"},                  // trimmed
+		{"not-a-date", "not-a-date"},                       // unrecognized passes through
+	}
+	for _, c := range cases {
+		if got := airedDate(c.in); got != c.want {
+			t.Errorf("airedDate(%q) = %q, want %q", c.in, got, c.want)
+		}
 	}
 }
 

@@ -158,14 +158,17 @@ func TestDetailRuntimeBadge(t *testing.T) {
 		t.Fatalf("series card should drop runtime, got:\n%s", frag)
 	}
 
-	// Single-episode cards show the episode's own runtime instead.
+	// Single-episode cards show the episode's own runtime and air date instead.
 	frag = renderFrag(t, "detail", detailData{
 		Row: libraryRowFor(Item{ProviderID: "tt0903747", Type: Episode, Season: iptr(1), Episode: iptr(1), Title: "Breaking Bad"}),
 		Meta: CinMeta{Runtime: "49 min"}, HasMeta: true,
-		EpisodeTitle: "Pilot", EpisodeRuntime: "0h 58m", HasEpisodeSynopsis: true,
+		EpisodeTitle: "Pilot", EpisodeRuntime: "0h 58m", EpisodeAired: "2008-01-20", HasEpisodeSynopsis: true,
 	})
 	if !strings.Contains(frag, `>0h 58m</span>`) {
 		t.Fatalf("episode card should show its own runtime, got:\n%s", frag)
+	}
+	if !strings.Contains(frag, `>Aired 2008-01-20</span>`) {
+		t.Fatalf("episode card should show its air date, got:\n%s", frag)
 	}
 	if strings.Contains(frag, "49 min") {
 		t.Fatalf("episode card must not show the series runtime, got:\n%s", frag)
