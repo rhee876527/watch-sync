@@ -3,7 +3,9 @@ package main
 import (
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
+	"time"
 )
 
 // displayRow is one rendered row in the Items view: either a single library
@@ -107,6 +109,7 @@ func collapseEpisodes(rows []LibraryRow, enable bool) []displayRow {
 // was folded in, otherwise the first episode); it is not counted as an episode.
 func aggregate(rep LibraryRow, members []LibraryRow) displayRow {
 	g := displayRow{Row: rep, IsGroup: true, Count: len(members), Episodes: members}
+	var last time.Time
 	var seasons []int
 	seenSeason := map[int]bool{}
 	for _, m := range members {
@@ -121,13 +124,69 @@ func aggregate(rep LibraryRow, members []LibraryRow) displayRow {
 		g.AnyJellyfin = g.AnyJellyfin || m.InJellyfin
 		g.AnyStremio = g.AnyStremio || m.InStremio
 		g.AnyTrakt = g.AnyTrakt || m.OnTrakt
+		if m.LastPlayedAt.After(last) {
+			last = m.LastPlayedAt
+		}
 		if m.Season != nil && !seenSeason[*m.Season] {
 			seenSeason[*m.Season] = true
 			seasons = append(seasons, *m.Season)
 		}
 	}
 	g.Seasons = seasonRange(seasons)
+	// The group's recency is its newest watched episode, so the default view's
+	// recently-watched sort ranks the whole group by that (same reconciliation
+	// as aggregateLibraryRow for the detail modal).
+	g.Row.WatchedAt, g.Row.LastPlayedAt = last, last
 	return g
+}
+
+// sortByRecency orders display rows for the default /all view (no filter
+// active): items with watch activity first, most recent on top; then never-
+// played items by release year, newest first; and anything without a year
+// falls back to a title-ordered tail. Stable, so equal keys keep their
+// previous (title) relative order.
+func sortByRecency(display []displayRow) {
+	sort.SliceStable(display, func(a, b int) bool {
+		ra, rb := display[a].Row, display[b].Row
+		aw := !ra.WatchedAt.IsZero()
+		bw := !rb.WatchedAt.IsZero()
+		if aw != bw {
+			return aw
+		}
+		if aw && !ra.WatchedAt.Equal(rb.WatchedAt) {
+			return ra.WatchedAt.After(rb.WatchedAt)
+		}
+		ya, yb := releaseYearStart(ra.Year), releaseYearStart(rb.Year)
+		switch {
+		case (ya > 0) != (yb > 0):
+			return ya > 0
+		case ya > 0 && ya != yb:
+			return ya > yb
+		}
+		return titleKey(ra.Title) < titleKey(rb.Title)
+	})
+}
+
+// releaseYearStart parses the leading release year out of a ReleaseInfo string
+// ("1994", "2008-2013"), returning 0 when there is no parseable year.
+func releaseYearStart(s string) int {
+	if len(s) < 4 {
+		return 0
+	}
+	for i := 0; i < 4; i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return 0
+		}
+	}
+	y, err := strconv.Atoi(s[:4])
+	if err != nil {
+		return 0
+	}
+	return y
+}
+
+func titleKey(s string) string {
+	return strings.ToLower(s)
 }
 
 // seasonRange renders a sorted, de-duplicated season list compactly: a

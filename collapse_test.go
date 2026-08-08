@@ -1,6 +1,9 @@
 package main
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func epRow(pid string, s, e int) LibraryRow {
 	return libraryRowFor(Item{ProviderID: pid, Type: Episode, Title: "Show", Season: &s, Episode: &e})
@@ -141,6 +144,9 @@ func TestCollapseAggregates(t *testing.T) {
 	w1 := row(1, 1, true, true, "")
 	r2 := row(1, 2, true, false, "")
 	r3 := row(3, 1, false, false, "source")
+	w1.LastPlayedAt = mustT(t, "2026-03-01T10:00:00Z")
+	r2.LastPlayedAt = mustT(t, "2026-01-02T09:00:00Z")
+	r3.LastPlayedAt = mustT(t, "2025-12-31T23:00:00Z")
 	out := collapseEpisodes([]LibraryRow{w1, r2, r3}, true)
 	if len(out) != 1 || !out[0].IsGroup {
 		t.Fatalf("expected one group, got %+v", out)
@@ -157,6 +163,40 @@ func TestCollapseAggregates(t *testing.T) {
 	}
 	if g.Seasons != "S1, S3" {
 		t.Fatalf("Seasons=%q, want \"S1, S3\"", g.Seasons)
+	}
+	// The group keeps the newest member activity for recently-watched sorting.
+	if !g.Row.LastPlayedAt.Equal(w1.LastPlayedAt) || !g.Row.WatchedAt.Equal(w1.LastPlayedAt) {
+		t.Fatalf("group rep should carry newest member activity, got %v", g.Row.WatchedAt)
+	}
+}
+
+func TestSortByRecency(t *testing.T) {
+	mk := func(title string, year string, watched bool, at string) displayRow {
+		d := displayRow{Row: libraryRowFor(Item{Type: Movie, Title: title, Watched: watched})}
+		d.Row.Year = year
+		if watched {
+			d.Row.WatchedAt = mustT(t, at)
+			d.Row.LastPlayedAt = d.Row.WatchedAt
+		}
+		return d
+	}
+	rows := []displayRow{
+		mk("Band of Brothers", "", true, "2026-02-02T00:00:00Z"),
+		mk("The Godfather", "1972", false, ""),
+		mk("A Very New Movie", "2024", false, ""),
+		mk("Old Film", "", true, "2026-01-01T00:00:00Z"),
+		mk("No Year Series", "", false, ""),
+		mk("Older Sun", "1960", false, ""),
+	}
+	sorted := append([]displayRow(nil), rows...)
+	sortByRecency(sorted)
+	got := make([]string, 0, len(sorted))
+	for _, d := range sorted {
+		got = append(got, d.Row.Title)
+	}
+	want := []string{"Band of Brothers", "Old Film", "A Very New Movie", "The Godfather", "Older Sun", "No Year Series"}
+	if strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Fatalf("sort order %v, want %v", got, want)
 	}
 }
 

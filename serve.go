@@ -523,6 +523,13 @@ func (s *Server) partialItems(w http.ResponseWriter, r *http.Request) {
 			display[i].Row.Rating = string(rb)
 		}
 	}
+	// The default /all view ranks by recent watch activity (newest first), with
+	// never-played items trailing by release year — done only here so exact
+	// filter views keep their title ordering and collapse still sees the
+	// title-sorted input it relies on.
+	if sig.Status == "" && sig.Type == "" && sig.Query == "" {
+		sortByRecency(display)
+	}
 	// Paginate AFTER collapse/enrich so page boundaries land on display rows
 	// (a collapsed series counts as one row), never mid-group.
 	total := len(display)
