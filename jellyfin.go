@@ -20,6 +20,7 @@ type Jellyfin struct {
 
 	client  *http.Client
 	idx     map[string]jfItem
+	watched map[string]bool // Jellyfin item ids already marked Played
 	playing map[string]bool // Jellyfin item ids with an active session
 	shows   map[string]showInfo
 }
@@ -102,6 +103,7 @@ func (j *Jellyfin) resolveUser(ctx context.Context) error {
 func (j *Jellyfin) load(ctx context.Context) ([]Item, error) {
 	if j.idx == nil {
 		j.idx = map[string]jfItem{}
+		j.watched = map[string]bool{}
 		j.shows = map[string]showInfo{}
 	}
 	if j.playing == nil {
@@ -221,6 +223,7 @@ func (j *Jellyfin) entryToItem(ctx context.Context, e jfEntry) (Item, bool) {
 	}
 
 	it.Watched = e.UserData.Played
+	j.watched[e.ID] = e.UserData.Played
 	if e.UserData.LastPlayedDate != "" {
 		if t, err := time.Parse(time.RFC3339, e.UserData.LastPlayedDate); err == nil {
 			it.LastPlayedAt = t
@@ -286,8 +289,28 @@ func (j *Jellyfin) MarkWatched(ctx context.Context, it Item) error {
 	if !ok {
 		return ErrNotInLibrary
 	}
-	_, err := j.do(ctx, http.MethodPost, "/Users/"+j.UserID+"/PlayedItems/"+id, nil)
-	return err
+	// Unwatch mirror: fresh data wins. Clear the played flag only if Jellyfin
+	// currently reports the item played — never re-stamp or invent dates.
+	if !it.Watched {
+		if !j.watched[id] {
+			return nil
+		}
+		body := map[string]any{"Played": false, "PlaybackPositionTicks": 0}
+		raw, _ := json.Marshal(body)
+		return j.postJSON(ctx, "/UserItems/"+id+"/UserData", raw)
+	}
+	// Idempotency: never re-stamp an item Jellyfin already reports as
+	// played. Marking it again re-stamps LastPlayedDate to the write time on
+	// every sync (see fix-watch-date-loop.md).
+	if j.watched[id] {
+		return nil
+	}
+	body := map[string]any{"Played": true}
+	if !it.LastPlayedAt.IsZero() {
+		body["LastPlayedDate"] = it.LastPlayedAt.UTC().Format(time.RFC3339)
+	}
+	raw, _ := json.Marshal(body)
+	return j.postJSON(ctx, "/UserItems/"+id+"/UserData", raw)
 }
 
 func (j *Jellyfin) WriteProgress(ctx context.Context, it Item) error {

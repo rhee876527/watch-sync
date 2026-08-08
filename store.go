@@ -219,6 +219,31 @@ func (s *Store) UpsertLibrary(src string, items []Item) error {
 	return tx.Commit()
 }
 
+// UnwatchKeys scans a freshly pulled batch against the source's own stored
+// column before merging, and returns the item keys that flipped watched→
+// unwatched (fresh data wins). Called before UpsertLibrary so the previous
+// state is still visible. Items not yet in the library are not "flips".
+func (s *Store) UnwatchKeys(src string, items []Item) (map[string]bool, error) {
+	out := map[string]bool{}
+	for _, it := range items {
+		if it.Watched {
+			continue
+		}
+		var w sql.NullInt64
+		err := s.db.QueryRow(`SELECT `+src+`_watched FROM library_items WHERE item_key = ?`, it.Key()).Scan(&w)
+		if err == sql.ErrNoRows {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if w.Valid && w.Int64 == 1 {
+			out[it.Key()] = true
+		}
+	}
+	return out, nil
+}
+
 // LibraryRow represents one merged row in the watch-history snapshot.
 // library_items is an archive: rows are written by pulls and imports and are
 // never pruned — once an item is seen it stays, so a show deleted from a
@@ -227,7 +252,11 @@ type LibraryRow struct {
 	Item
 	InJellyfin bool
 	InStremio  bool
-	OnTrakt    bool
+	// Per-source watched flags, for the engine sync-guard: a sync push is a
+	// no-op when the target already reports the state we would write.
+	JellyfinWatched bool
+	StremioWatched  bool
+	OnTrakt         bool
 	// Status derived from the per-target ledger.
 	LastResolution string
 	LastError      string
@@ -332,6 +361,8 @@ func scanLibraryRows(rows *sql.Rows) ([]LibraryRow, error) {
 		r.PosterURL = poster.String
 		r.InJellyfin = jw.Valid
 		r.InStremio = sw.Valid
+		r.JellyfinWatched = jw.Valid && jw.Int64 == 1
+		r.StremioWatched = sw.Valid && sw.Int64 == 1
 		r.OnTrakt = tw.Valid
 		r.LastResolution = res.String
 		r.LastError = lerr.String

@@ -152,7 +152,7 @@ func runPush(dbPath, from, to string, mirror, dev bool) {
 		kind = "mirror"
 	}
 	res := &RunResult{StartedAt: time.Now()}
-	eng.pushTarget(context.Background(), target, kind, false, res)
+	eng.pushTarget(context.Background(), target, kind, false, res, nil)
 	eng.log(res)
 	fmt.Printf("done in %s: pushed=%d failed=%d\n", res.Duration, res.Pushed, res.Failed)
 }

@@ -134,13 +134,42 @@ func TestRunPushesAfterChange(t *testing.T) {
 	}
 }
 
+// TestRunTreatsNotInLibraryAsOptimisticSkip verifies that a push to a target
+// whose library lacks the item resolves to ErrNotInLibrary and is optimistically
+// skipped (resolution "absent"), never counted as a failure or retried. The
+// target's own pull reports the item as unwatched, so the sync-guard lets the
+// write through and it surfaces the missing-item case.
 func TestRunTreatsNotInLibraryAsOptimisticSkip(t *testing.T) {
-	eng, fakes := testEngine(t)
-	// Only jellyfin's service exists; its library lacks the items, so any
-	// push to it resolves to ErrNotInLibrary and is optimistically skipped.
+	st, err := OpenStore(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	// Jellyfin is the source (reports the movie watched); Stremio is the
+	// absent target: its pull has the item dimmed (not watched) and any
+	// write to it fails with ErrNotInLibrary.
+	fakes := map[string]*fakeSvc{
+		"jellyfin": {
+			name: "jellyfin",
+			items: []Item{
+				{ProviderID: "tt1234567", Type: Movie, Title: "A Movie", Watched: true,
+					WatchedAt: mustT(t, "2026-01-01T12:00:00Z"), LastPlayedAt: mustT(t, "2026-01-01T12:00:00Z")},
+			},
+		},
+		"stremio": {
+			name: "stremio",
+			items: []Item{
+				{ProviderID: "tt1234567", Type: Movie, Title: "A Movie", Watched: false},
+			},
+		},
+	}
+	eng := &Engine{Store: st}
 	eng.Client = func(name string) (Service, bool) {
-		if name == "jellyfin" {
-			return &absentSvc{fakeSvc{name: "jellyfin", items: fakes["jellyfin"].items}}, true
+		switch name {
+		case "jellyfin":
+			return fakes["jellyfin"], true
+		case "stremio":
+			return &absentSvc{fakeSvc{name: "stremio", items: fakes["stremio"].items}}, true
 		}
 		return nil, false
 	}
@@ -168,11 +197,11 @@ func TestRunTreatsNotInLibraryAsOptimisticSkip(t *testing.T) {
 	}
 
 	// Ledger records the skip as an optimistic resolution, never retried.
-	ledger, err := eng.Store.SyncedKeys("jellyfin")
+	ledger, err := eng.Store.SyncedKeys("stremio")
 	if err != nil {
 		t.Fatal(err)
 	}
-	row := ledger["jellyfin:movie:tt1234567"]
+	row := ledger["stremio:movie:tt1234567"]
 	if row.LastResolution != "absent" {
 		t.Fatalf("resolution=%q, want absent", row.LastResolution)
 	}
@@ -181,6 +210,96 @@ func TestRunTreatsNotInLibraryAsOptimisticSkip(t *testing.T) {
 	}
 	if row.Retries != 0 {
 		t.Fatalf("retries=%d, want 0", row.Retries)
+	}
+}
+
+// recSvc records the watched values it receives from MarkWatched, so tests
+// can assert that an unwatch was actually mirrored to a target.
+type recSvc struct {
+	fakeSvc
+	unwatched []string
+	watched   []string
+}
+
+func (r *recSvc) MarkWatched(ctx context.Context, it Item) error {
+	if it.Watched {
+		r.watched = append(r.watched, it.Key())
+	} else {
+		r.unwatched = append(r.unwatched, it.Key())
+	}
+	return nil
+}
+
+// TestRunMirrorsFreshUnwatchToOtherSource verifies the fresh-data-wins rule:
+// when Stremio's fresh pull flips an item watched→unwatched (compared to its
+// own stored column), the engine pushes that unwatch to Jellyfin — regardless
+// of what Jellyfin reports.
+func TestRunMirrorsFreshUnwatchToOtherSource(t *testing.T) {
+	st, err := OpenStore(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+
+	movie := func(watched bool) Item {
+		return Item{ProviderID: "tt1234567", Type: Movie, Title: "A Movie", Watched: watched,
+			WatchedAt: mustT(t, "2026-01-01T12:00:00Z"), LastPlayedAt: mustT(t, "2026-01-01T12:00:00Z")}
+	}
+	stremio := &fakeSvc{name: "stremio", items: []Item{movie(true)}}
+	jellyfin := &recSvc{fakeSvc: fakeSvc{name: "jellyfin", items: []Item{movie(true)}}}
+	eng := &Engine{Store: st}
+	eng.Client = func(name string) (Service, bool) {
+		switch name {
+		case "stremio":
+			return stremio, true
+		case "jellyfin":
+			return jellyfin, true
+		}
+		return nil, false
+	}
+
+	// Run 1: everything watched → baselines, nothing pushed.
+	if res := eng.Run(context.Background(), false); res.Pushed != 0 {
+		t.Fatalf("first run pushed=%d, want 0 (baseline only)", res.Pushed)
+	}
+
+	// Stremio now reports the movie unwatched — a fresh watched→unwatched flip.
+	// Jellyfin still reports it watched.
+	stremio.items = []Item{movie(false)}
+
+	res := eng.Run(context.Background(), false)
+	if res.Pushed != 1 {
+		t.Fatalf("expected exactly one unwatch push, got %+v", res.Lines)
+	}
+	if len(jellyfin.unwatched) != 1 || jellyfin.unwatched[0] != "movie:tt1234567" {
+		t.Fatalf("jellyfin should have received the unwatch, got unwatched=%v watched=%v",
+			jellyfin.unwatched, jellyfin.watched)
+	}
+	if len(jellyfin.watched) != 0 {
+		t.Fatalf("jellyfin should not be re-watched, got %v", jellyfin.watched)
+	}
+	// Ledger records the mirrored unwatch as resolved and unwatched.
+	ledger, _ := eng.Store.SyncedKeys("jellyfin")
+	row := ledger["jellyfin:movie:tt1234567"]
+	if row.LastResolution != "source" {
+		t.Fatalf("resolution=%q, want source", row.LastResolution)
+	}
+	if *row.SrcWatched != 0 {
+		t.Fatalf("baseline src_watched=%d, want 0 (mirrored unwatch)", *row.SrcWatched)
+	}
+
+	// A third identical run must not re-push or re-watch: the flip is gone
+	// (both sources now report unwatched consistently) and the guard absorbs
+	// Jellyfin's own watched-column lingering date.
+	jellyfin.watched = nil
+	jellyfin.unwatched = nil
+	res3 := eng.Run(context.Background(), false)
+	if res3.Pushed != 0 {
+		t.Fatalf("third run pushed=%d, want 0 (no loop)", res3.Pushed)
+	}
+	if len(jellyfin.unwatched) != 0 || len(jellyfin.watched) != 0 {
+		t.Fatalf("third run must not write to jellyfin, got unwatched=%v watched=%v",
+			jellyfin.unwatched, jellyfin.watched)
 	}
 }
 
@@ -202,9 +321,88 @@ func TestSettingsRoundTrip(t *testing.T) {
 	}
 }
 
-// TestRunKeepsWatchedRowsAfterSourceDeletion verifies that deleting an item
-// from a source's library no longer removes it from ours: the snapshot is a
-// history archive, not a mirror.
+// TestEngine_PushSkipsWhenTargetAlreadyHasState verifies the sync-guard
+// (fix-watch-date-loop.md §4): when the target's own library already reports
+// the item as watched, a source-only timestamp change must not trigger a
+// push — the write is skipped, logged as unchanged, and the current
+// fingerprint becomes the new baseline (resolution "target").
+func TestEngine_PushSkipsWhenTargetAlreadyHasState(t *testing.T) {
+	st, err := OpenStore(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	// Both sources already report the movie watched; Stremio is the push
+	// target and already has the state.
+	fakes := map[string]*fakeSvc{
+		"jellyfin": {
+			name: "jellyfin",
+			items: []Item{
+				{ProviderID: "tt1234567", Type: Movie, Title: "A Movie", Watched: true,
+					WatchedAt: mustT(t, "2026-01-01T12:00:00Z"), LastPlayedAt: mustT(t, "2026-01-01T12:00:00Z")},
+			},
+		},
+		"stremio": {
+			name: "stremio",
+			items: []Item{
+				{ProviderID: "tt1234567", Type: Movie, Title: "A Movie", Watched: true,
+					WatchedAt: mustT(t, "2026-01-01T12:00:00Z"), LastPlayedAt: mustT(t, "2026-01-01T12:00:00Z")},
+			},
+		},
+	}
+	eng := &Engine{Store: st}
+	eng.Client = func(name string) (Service, bool) {
+		if f, ok := fakes[name]; ok {
+			return f, true
+		}
+		return nil, false
+	}
+
+	// First run: baseline recorded for both targets, nothing pushed.
+	if res := eng.Run(context.Background(), false); res.Pushed != 0 {
+		t.Fatalf("first run pushed=%d, want 0 (baseline only)", res.Pushed)
+	}
+
+	// The source's timestamp moves forward — the only fingerprint change.
+	fakes["jellyfin"].items[0].WatchedAt = mustT(t, "2026-01-02T00:00:00Z")
+	fakes["jellyfin"].items[0].LastPlayedAt = mustT(t, "2026-01-02T00:00:00Z")
+
+	res := eng.Run(context.Background(), false)
+	if res.Pushed != 0 {
+		t.Fatalf("second run pushed=%d, want 0 (target already has state)", res.Pushed)
+	}
+	if res.Failed != 0 {
+		t.Fatalf("failed=%d, want 0", res.Failed)
+	}
+	unchanged := 0
+	for _, l := range res.Lines {
+		if strings.Contains(l, "unchanged") {
+			unchanged++
+		}
+	}
+	if unchanged == 0 {
+		t.Fatalf("expected unchanged lines, got %+v", res.Lines)
+	}
+
+	// The guard records the new fingerprint as the baseline with resolution
+	// "target" — so a third run sees no change at all.
+	ledger, _ := eng.Store.SyncedKeys("stremio")
+	row := ledger["stremio:movie:tt1234567"]
+	if row.LastResolution != "target" {
+		t.Fatalf("resolution=%q, want target", row.LastResolution)
+	}
+	if *row.SrcWatched != 1 {
+		t.Fatalf("baseline src_watched=%d, want 1", *row.SrcWatched)
+	}
+	if row.SrcPlayedAt != "2026-01-02T00:00:00Z" {
+		t.Fatalf("baseline src_played_at=%q, want the moved source date", row.SrcPlayedAt)
+	}
+
+	if res3 := eng.Run(context.Background(), false); res3.Pushed != 0 {
+		t.Fatalf("third run pushed=%d, want 0", res3.Pushed)
+	}
+}
+
 func TestRunKeepsWatchedRowsAfterSourceDeletion(t *testing.T) {
 	eng, fakes := testEngine(t)
 	eng.Run(context.Background(), true)

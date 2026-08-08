@@ -891,7 +891,7 @@ func (s *Server) runPush(w http.ResponseWriter, r *http.Request) {
 	res := &RunResult{StartedAt: time.Now()}
 	// Manual pushes always come from the library (source of truth).
 	s.runMu.Lock()
-	s.eng.pushTarget(r.Context(), tgt, kind, false, res)
+	s.eng.pushTarget(r.Context(), tgt, kind, false, res, nil)
 	s.runMu.Unlock()
 	_ = s.persistRun(res)
 	if frag, err := s.actionsFrag(res); err == nil {

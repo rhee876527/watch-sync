@@ -330,11 +330,21 @@ func (s *Stremio) MarkWatched(ctx context.Context, it Item) error {
 		lib.State.LastWatched = ""
 		return s.put(ctx, lib)
 	}
-	now := time.Now().UTC().Format(time.RFC3339)
+	// Idempotency: never re-put an item that already reflects the watched
+	// state we would write. Re-pushing would re-stamp the timestamp and
+	// inflate timesWatched on every sync (see fix-watch-date-loop.md).
+	if watchedState(lib) && it.PositionMS == nil {
+		return nil
+	}
+	// Genuine unwatched→watched transition: carry the date reported by the
+	// source server (it.LastPlayedAt) — never create one here.
 	lib.State.TimesWatched++
-	lib.State.LastWatched = now
-	if lib.Type == "movie" && lib.State.Watched == "" {
-		lib.State.Watched = now
+	if !it.LastPlayedAt.IsZero() {
+		t := it.LastPlayedAt.UTC().Format(time.RFC3339)
+		lib.State.LastWatched = t
+		if lib.Type == "movie" {
+			lib.State.Watched = t
+		}
 	}
 	if it.PositionMS != nil {
 		lib.State.TimeOffset = 0 // Stremio convention: fully watched resets resume

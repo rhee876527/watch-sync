@@ -33,13 +33,20 @@ type RunResult struct {
 }
 
 // Run pulls every configured source, merges into library_items, then runs the
-// enabled forward-only auto-push (PRD §7).
+// enabled auto-push (PRD §7). Fresh data wins: a pull that flips an item the
+// source previously recorded as watched to unwatched is a real signal that is
+// recorded and mirrored to the other subscribed sources — the app never
+// creates watch state, it only relays it.
 func (e *Engine) Run(ctx context.Context, dryRun bool) *RunResult {
 	res := &RunResult{StartedAt: time.Now()}
 	defer func() { res.Duration = time.Since(res.StartedAt) }()
 
 	settings, _ := e.Store.AllSettings()
 
+	// Unwatch flips detected per source during the pull phase (checked against
+	// the source's own stored column before merging, so the previous state is
+	// still visible). Keyed by source → item_key.
+	flips := map[string]map[string]bool{}
 	for _, name := range []string{"jellyfin", "stremio", "trakt"} {
 		c, ok := e.Client(name)
 		if !ok {
@@ -51,6 +58,12 @@ func (e *Engine) Run(ctx context.Context, dryRun bool) *RunResult {
 			continue
 		}
 		res.Pulled += len(items)
+		f, err := e.Store.UnwatchKeys(name, items)
+		if err != nil {
+			res.Lines = append(res.Lines, fmt.Sprintf("✗ %s flip scan: %v", name, err))
+		} else if len(f) > 0 {
+			flips[name] = f
+		}
 		res.Merged += len(items)
 		if err := e.Store.UpsertLibrary(name, items); err != nil {
 			res.Lines = append(res.Lines, fmt.Sprintf("✗ %s merge: %v", name, err))
@@ -69,14 +82,28 @@ func (e *Engine) Run(ctx context.Context, dryRun bool) *RunResult {
 		if !ok || !push {
 			continue
 		}
-		e.pushTarget(ctx, c, "sync", dryRun, res)
+		e.pushTarget(ctx, c, "sync", dryRun, res, flips[oppositeSource(name)])
 	}
 	return res
 }
 
+// oppositeSource maps a push target to the source whose fresh pull this target
+// should mirror. Jellyfin and Stremio are the only push targets (schema.md).
+func oppositeSource(name string) string {
+	if name == "jellyfin" {
+		return "stremio"
+	}
+	if name == "stremio" {
+		return "jellyfin"
+	}
+	return ""
+}
+
 // pushTarget runs sync-push (or the manual push kinds) to one target.
-// kind: sync | force_monotonic | mirror.
-func (e *Engine) pushTarget(ctx context.Context, target Service, kind string, dryRun bool, res *RunResult) {
+// kind: sync | force_monotonic | mirror. unwatchKeys is the set of item keys
+// (from the opposite source's fresh pull) that flipped watched→unwatched this
+// run and must be mirrored to this target.
+func (e *Engine) pushTarget(ctx context.Context, target Service, kind string, dryRun bool, res *RunResult, unwatchKeys map[string]bool) {
 	name := target.Name()
 	ledger, err := e.Store.SyncedKeys(name)
 	if err != nil {
@@ -89,23 +116,79 @@ func (e *Engine) pushTarget(ctx context.Context, target Service, kind string, dr
 		return
 	}
 
+	// mirrorUnwatch pushes a fresh-data unwatch to this target and records it.
+	// The unwatch is state the source reported (watched→unwatched); the target's
+	// own flag is irrelevant — fresh data wins and we relay it.
+	mirrorUnwatch := func(it Item, key string, prev SyncedRow) {
+		if dryRun {
+			res.PushedList = append(res.PushedList, fmt.Sprintf("would mirror unwatch %q", it.Title))
+			res.Lines = append(res.Lines, fmt.Sprintf("· %s %s: would push (unwatch)", name, it.Title))
+			return
+		}
+		if err := e.writeUnwatch(ctx, target, it); err != nil {
+			if errors.Is(err, ErrNotInLibrary) {
+				res.Skipped++
+				r := okRow(key, name, it, "sync", prev)
+				r.LastResolution = "absent"
+				_ = e.Store.UpsertSynced(r)
+				return
+			}
+			res.Failed++
+			_ = e.Store.UpsertSynced(failRow(key, name, it, prev, err))
+			res.Lines = append(res.Lines, fmt.Sprintf("✗ %s %s: %v", name, it.Title, err))
+			return
+		}
+		res.Pushed++
+		_ = e.Store.UpsertSynced(unwatchRow(key, name, it))
+		res.PushedList = append(res.PushedList, fmt.Sprintf("pushed %q (unwatch)", it.Title))
+		res.Lines = append(res.Lines, fmt.Sprintf("✓ %s %s: pushed (unwatch)", name, it.Title))
+	}
+
 	for _, row := range items {
 		it := row.Item
 		key := it.SyncKey(name)
 		prev, known := ledger[key]
 
 		if kind == "sync" {
-			// Forward-only: nothing changed since the recorded baseline → skip.
 			cur := fingerprint(it)
+			// First sighting: record baseline without pushing (PRD §7).
+			if !known {
+				e.recordBaseline(it, key, name)
+				res.Lines = append(res.Lines, fmt.Sprintf("⤳ %s %s: baseline recorded", name, it.Title))
+				continue
+			}
+			// Fresh-data unwatch: the app is a pass-through. If the opposite
+			// source's fresh pull flipped this item watched→unwatched, mirror
+			// that unwatch here — regardless of what this target reports.
+			if unwatchKeys[it.Key()] {
+				mirrorUnwatch(it, key, prev)
+				continue
+			}
+			// Fully unwatched with no progress: there is nothing to write — a
+			// pushed unwatch was already handled above, and any lingering
+			// played_at date must not re-trigger a no-op "push" on later runs.
+			if !it.Watched && !wantsPositionWrite(it) {
+				res.Skipped++
+				_ = e.Store.UpsertSynced(guardRow(key, name, it, prev))
+				res.Lines = append(res.Lines, fmt.Sprintf("⤳ %s %s: unchanged", name, it.Title))
+				continue
+			}
+			// Forward-only (no stack change): if nothing changed since the
+			// baseline fingerprint → skip (fix-watch-date-loop.md §4).
 			if known && !changed(cur, prev) {
 				res.Skipped++
 				res.Lines = append(res.Lines, fmt.Sprintf("⤳ %s %s: unchanged", name, it.Title))
 				continue
 			}
-			// First sighting: record baseline without pushing (PRD §7).
-			if !known {
-				e.recordBaseline(it, key, name)
-				res.Lines = append(res.Lines, fmt.Sprintf("⤳ %s %s: baseline recorded", name, it.Title))
+			// Sync-guard: if the target already reports the watched state we
+			// would write, a push would only re-stamp the timestamp — and
+			// lastWatched must never come from this app (fix-watch-date-loop.md
+			// §4). Skip the write and record the current fingerprint as the
+			// new baseline so the loop stays broken run-over-run.
+			if targetWatched(row, name) && !wantsPositionWrite(it) {
+				res.Skipped++
+				_ = e.Store.UpsertSynced(guardRow(key, name, it, prev))
+				res.Lines = append(res.Lines, fmt.Sprintf("⤳ %s %s: unchanged", name, it.Title))
 				continue
 			}
 		}
@@ -196,6 +279,67 @@ func failRow(key, target string, it Item, prev SyncedRow, err error) SyncedRow {
 	r.LastError = err.Error()
 	r.LastResolution = prev.LastResolution
 	return r
+}
+
+// targetWatched reports whether the target's own library already marks the
+// item as watched (the sync-guard's precondition for skipping a write).
+func targetWatched(row LibraryRow, name string) bool {
+	switch name {
+	case "jellyfin":
+		return row.JellyfinWatched
+	case "stremio":
+		return row.StremioWatched
+	}
+	return false
+}
+
+// wantsPositionWrite reports whether the item carries progress that warrants
+// a WriteProgress call even when the watched flag already matches.
+func wantsPositionWrite(it Item) bool {
+	return it.PositionMS != nil && *it.PositionMS > 0
+}
+
+// guardRow records a sync-guard skip as the new baseline: forward-only, no
+// push performed, resolution "target" (the target already had the state).
+func guardRow(key, target string, it Item, prev SyncedRow) SyncedRow {
+	r := okRow(key, target, it, "sync", prev)
+	r.LastResolution = "target"
+	r.LastPushAt = ""
+	return r
+}
+
+// writeUnwatch mirrors a fresh-data unwatch: it clears the watched flag on the
+// target exactly like a watch push inverts it. Timestamps are never invented
+// here — clearing watched simply clears; no date is set (fix-watch-date-loop.md).
+func (e *Engine) writeUnwatch(ctx context.Context, target Service, it Item) error {
+	uw := it
+	uw.Watched = false
+	uw.WatchedAt = time.Time{}
+	uw.LastPlayedAt = time.Time{}
+	uw.PositionMS = nil
+	return target.MarkWatched(ctx, uw)
+}
+
+// unwatchRow records a pushed unwatch as the target's new baseline so the
+// next run sees no change and skips (resolution "source": the state came from
+// a fresh source pull and is recorded, never retried).
+func unwatchRow(key, target string, it Item) SyncedRow {
+	zerov, zeroPos := 0, int64(0)
+	return SyncedRow{
+		SyncKey:        key,
+		Target:         target,
+		ProviderID:     it.ProviderID,
+		MediaType:      string(it.Type),
+		Season:         it.Season,
+		Episode:        it.Episode,
+		PushKind:       "sync",
+		LastPushAt:     now(),
+		SrcWatched:     &zerov,
+		SrcPositionMs:  &zeroPos,
+		LastResolution: "source",
+		ResolvedAt:     now(),
+		Retries:        0,
+	}
 }
 
 // fingerprint of the library state, compared against the ledger baseline.
