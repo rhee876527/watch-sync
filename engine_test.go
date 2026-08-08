@@ -202,6 +202,85 @@ func TestSettingsRoundTrip(t *testing.T) {
 	}
 }
 
+// TestRunKeepsWatchedRowsAfterSourceDeletion verifies that deleting an item
+// from a source's library no longer removes it from ours: the snapshot is a
+// history archive, not a mirror.
+func TestRunKeepsWatchedRowsAfterSourceDeletion(t *testing.T) {
+	eng, fakes := testEngine(t)
+	eng.Run(context.Background(), true)
+
+	// Jellyfin drops the movie from its library entirely.
+	fakes["jellyfin"].items = []Item{}
+	eng.Run(context.Background(), true)
+
+	rows, err := eng.Store.ListLibrary("", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 2 {
+		t.Fatalf("rows after source deletion=%d, want 2 (nothing pruned)", len(rows))
+	}
+	var movie *LibraryRow
+	for i := range rows {
+		if rows[i].ProviderID == "tt1234567" {
+			movie = &rows[i]
+		}
+	}
+	if movie == nil {
+		t.Fatal("watched movie vanished after source deletion")
+	}
+	if !movie.InJellyfin || !movie.Watched {
+		t.Fatalf("watched movie provenance lost after deletion: %+v", *movie)
+	}
+}
+
+// TestRunDoesNotPruneStremioUnwatchedRow confirms that an item present in the
+// Stremio library but not yet watched survives a run (dimmed, never pruned).
+func TestRunDoesNotPruneStremioUnwatchedRow(t *testing.T) {
+	st, err := OpenStore(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	stremio := &fakeSvc{name: "stremio", items: []Item{
+		{ProviderID: "tt1234567", Type: Movie, Title: "A Movie", Watched: false},
+	}}
+	eng := &Engine{Store: st}
+	eng.Client = func(name string) (Service, bool) {
+		if name == "stremio" {
+			return stremio, true
+		}
+		return nil, false
+	}
+
+	eng.Run(context.Background(), true)
+	if res := eng.Run(context.Background(), true); res.Pulled != 1 {
+		t.Fatalf("pulled=%d, want 1", res.Pulled)
+	}
+
+	rows, err := eng.Store.ListLibrary("", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var movie LibraryRow
+	found := false
+	for _, rr := range rows {
+		if rr.ProviderID == "tt1234567" {
+			movie = rr
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("unwatched Stremio row was pruned")
+	}
+	if movie.Watched {
+		t.Fatalf("movie should stay unwatched (dim), got %+v", movie)
+	}
+	if !movie.InStremio {
+		t.Fatalf("movie should still be in Stremio, got %+v", movie)
+	}
+}
+
 func iptr(n int) *int { return &n }
 
 func mustT(t *testing.T, s string) time.Time {

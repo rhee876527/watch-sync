@@ -219,16 +219,10 @@ func (s *Store) UpsertLibrary(src string, items []Item) error {
 	return tx.Commit()
 }
 
-// PruneLibrary deletes snapshot rows that left the live libraries
-// (Jellyfin/Stremio). Trakt-only rows survive: they are refreshed only by
-// re-import (schema.md).
-func (s *Store) PruneLibrary(runStart time.Time) error {
-	_, err := s.db.Exec(`DELETE FROM library_items
-		WHERE updated_at < ? AND trakt_watched IS NULL`,
-		runStart.UTC().Format(time.RFC3339))
-	return err
-}
-
+// LibraryRow represents one merged row in the watch-history snapshot.
+// library_items is an archive: rows are written by pulls and imports and are
+// never pruned — once an item is seen it stays, so a show deleted from a
+// source library keeps its history here. watch-sync reset is the only eraser.
 type LibraryRow struct {
 	Item
 	InJellyfin bool

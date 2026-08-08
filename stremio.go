@@ -226,8 +226,15 @@ func (s *Stremio) Pull(ctx context.Context) ([]Item, error) {
 		// movie is only marked watched when Stremio flags it (flaggedWatched),
 		// and a series when its watched bitfield marks ≥1 episode. Ignoring
 		// this would report mere plays as fully watched.
+		//
+		// Presence is explicit, like Jellyfin: emit the item when it is
+		// genuinely watched (even if Stremio marks it removed/temp after the
+		// fact) or still in the library (removed=false and temp=false). An
+		// in-library-but-unwatched item comes through as Watched=false so the
+		// snapshot keeps it, dimmed, instead of dropping it.
 		watched := watchedState(it)
-		if !watched {
+		inLibrary := !it.Removed && !it.Temp
+		if !watched && !inLibrary {
 			continue
 		}
 		item := Item{

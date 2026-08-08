@@ -58,10 +58,6 @@ func (e *Engine) Run(ctx context.Context, dryRun bool) *RunResult {
 		}
 		res.Lines = append(res.Lines, fmt.Sprintf("✓ %s: %d items pulled", name, len(items)))
 	}
-	if err := e.Store.PruneLibrary(res.StartedAt); err != nil {
-		res.Lines = append(res.Lines, fmt.Sprintf("✗ prune: %v", err))
-	}
-
 	for _, name := range []string{"jellyfin", "stremio"} {
 		var push bool
 		if v, ok := settings[name+".push"]; ok && string(v) != "" {
