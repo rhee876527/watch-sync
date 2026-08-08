@@ -39,7 +39,7 @@ func ClientsFromSettings(settings map[string]json.RawMessage, store *Store) []Se
 		out = append(out, jf)
 	}
 
-	stremio := &Stremio{}
+	stremio := &Stremio{Store: store}
 	if v, ok := settings["stremio.auth_key"]; ok {
 		_ = unmarshal(v, &stremio.AuthKey)
 	}

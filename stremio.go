@@ -19,6 +19,9 @@ import (
 type Stremio struct {
 	AuthKey string
 
+	// Store lets Pull resolve a series' Cinemeta episode ordering from cache,
+	// so a watched series can be expanded into its per-episode rows.
+	Store  *Store
 	client *http.Client
 	lib    map[string]*stLibItem
 }
@@ -254,6 +257,13 @@ func (s *Stremio) Pull(ctx context.Context) ([]Item, error) {
 			}
 		}
 		out = append(out, item)
+		// A watched series is stored by Stremio as one whole-show item with a
+		// per-episode watched bitmask — no per-episode records exist. Recover
+		// the watched episodes so the show renders as an expandable card, the
+		// same way Jellyfin episode rows already make it one.
+		if it.Type == "series" {
+			out = append(out, s.seriesEpisodes(it)...)
+		}
 	}
 	return out, nil
 }
@@ -321,6 +331,15 @@ func (s *Stremio) MarkWatched(ctx context.Context, it Item) error {
 	lib, err := s.get(ctx, it)
 	if err != nil {
 		return err
+	}
+	// Per-episode series writes are bitfield surgery: the datastore keeps one
+	// series item whose state.watched bitmask marks individually watched
+	// episodes, so a jellyfin episode mark lands on the exact episode. Only
+	// when the show's Cinemeta ordering is cached — otherwise fall through to
+	// the whole-show path below.
+	if it.Type == Episode && lib.Type == "series" && it.Season != nil && it.Episode != nil &&
+		s.seriesEpisodeIDs(it.ProviderID) != nil {
+		return s.markSeriesEpisode(ctx, lib, it)
 	}
 	if !it.Watched {
 		// Unwatch only happens via mirror pushes; handled here defensively

@@ -105,6 +105,17 @@ If the console warns *"Don't paste code into the DevTools Console"*, type
 - watch-sync talks to the official `https://api.strem.io` datastore API
   (`datastoreGet` / `datastorePut`) that the Stremio clients themselves use.
 
+### Series episode dates
+
+Stremio stores a series as one record: a watched bitmask (which episodes) plus
+a single series-level `lastWatched` — there are no per-episode timestamps.
+watch-sync recovers per-episode dates **forward-only** by diffing consecutive
+pulls (newly-watched episodes get the `lastWatched` of the sweep where they
+appeared); episodes already watched when the feature starts keep one shared
+date because Stremio never stored anything better. Dates are approximations —
+from normal playback they're ~the completion time, from a manual mark the
+episode's release date. See `schema.md` → `stremio_baseline`.
+
 ---
 
 ## Trakt

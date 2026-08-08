@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -81,6 +82,17 @@ CREATE TABLE IF NOT EXISTS cache (
   payload    BLOB NOT NULL,
   fetched_at TEXT NOT NULL,
   PRIMARY KEY (kind, cache_key)
+) STRICT;
+
+-- Per-series baseline for forward-only per-episode Stremio watch dates
+-- (stremio_episodes.go): the watched-set and series-level lastWatched of the
+-- last pull sweep, so newly-appeared watched bits can be stamped with the
+-- timestamp Stremio reported when they appeared, instead of giving every
+-- episode the one series-level date.
+CREATE TABLE IF NOT EXISTS stremio_baseline (
+  series_id  TEXT PRIMARY KEY,
+  payload    TEXT NOT NULL,   -- JSON {mask:[episode video ids], ts:RFC3339|""}
+  updated_at TEXT NOT NULL
 ) STRICT;
 `
 
@@ -434,6 +446,78 @@ func (s *Store) ClearMetaCache() error {
 	return err
 }
 
+// ---- stremio pull baseline ----
+
+// stremioBaselineState is what a watched series' pull sweep remembers: the set
+// of watched episode ids as-of that sweep and the series-level lastWatched
+// value Stremio reported then. ts is RFC3339 or "" when Stremio reported no
+// timestamp that sweep.
+type stremioBaselineState struct {
+	Mask []string `json:"mask"`
+	TS   string   `json:"ts"`
+}
+
+// GetStremioBaseline returns the last sweep's watched-set and series
+// lastWatched for a series. ok=false when no baseline exists yet (the sweep
+// that first sees the show handsoff today's shared-date behavior).
+func (s *Store) GetStremioBaseline(pid string) (mask []string, ts string, ok bool, err error) {
+	var payload string
+	err = s.db.QueryRow(`SELECT payload FROM stremio_baseline WHERE series_id = ?`, pid).Scan(&payload)
+	if err == sql.ErrNoRows {
+		return nil, "", false, nil
+	}
+	if err != nil {
+		return nil, "", false, err
+	}
+	var b stremioBaselineState
+	if err := json.Unmarshal([]byte(payload), &b); err != nil {
+		return nil, "", false, err
+	}
+	return b.Mask, b.TS, true, nil
+}
+
+// SetStremioBaseline records the current sweep's watched state for a series.
+// Persisted on every sweep even when nothing changed — Stremio bumps lastWatched
+// on plain replays without adding watched bits, so ts must track the latest
+// timestamp or the next genuinely-new episodes would be stamped with an old one.
+func (s *Store) SetStremioBaseline(pid string, mask []string, ts string) error {
+	b, err := json.Marshal(stremioBaselineState{Mask: mask, TS: ts})
+	if err != nil {
+		return err
+	}
+	_, err = s.db.Exec(`INSERT INTO stremio_baseline(series_id, payload, updated_at) VALUES(?,?,?)
+		ON CONFLICT(series_id) DO UPDATE SET payload=excluded.payload, updated_at=excluded.updated_at`,
+		pid, string(b), now())
+	return err
+}
+
+// StremioEpisodeDates returns, keyed by Stremio video id "{pid}:{season}:{ep}",
+// the stremio_played_at currently stored for each watched episode of the
+// series. seriesEpisodes re-emits these when an episode was already known to
+// the baseline, so the snapshot upsert preserves a previously diffed date
+// instead of overwriting it with the shared series-level timestamp.
+func (s *Store) StremioEpisodeDates(provider string) (map[string]string, error) {
+	rows, err := s.db.Query(`SELECT season, episode, stremio_played_at FROM library_items
+		WHERE provider_id = ? AND media_type = 'episode' AND stremio_watched = 1`, provider)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]string{}
+	var season, episode sql.NullInt64
+	var played sql.NullString
+	for rows.Next() {
+		if err := rows.Scan(&season, &episode, &played); err != nil {
+			return nil, err
+		}
+		if !season.Valid || !episode.Valid {
+			continue
+		}
+		out[provider+":"+strconv.Itoa(int(season.Int64))+":"+strconv.Itoa(int(episode.Int64))] = played.String
+	}
+	return out, rows.Err()
+}
+
 // ---- synced_items ledger ----
 
 type SyncedRow struct {
@@ -496,7 +580,7 @@ func (s *Store) SyncedKeys(target string) (map[string]SyncedRow, error) {
 }
 
 func (s *Store) Reset() error {
-	_, err := s.db.Exec(`DELETE FROM synced_items; DELETE FROM library_items;`)
+	_, err := s.db.Exec(`DELETE FROM synced_items; DELETE FROM library_items; DELETE FROM stremio_baseline;`)
 	return err
 }
 
