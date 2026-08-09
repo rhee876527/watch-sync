@@ -66,6 +66,27 @@ func TestItemsPosterFallbackAttr(t *testing.T) {
 	}
 }
 
+func TestTypeIcon(t *testing.T) {
+	frag := renderFrag(t, "items", itemsData{Rows: []displayRow{
+		{Row: libraryRowFor(Item{ProviderID: "tt0111161", Type: Movie, Title: "The Shawshank Redemption"})},
+		{Row: libraryRowFor(Item{ProviderID: "tt0903747", Type: Series, Title: "Breaking Bad"})},
+		{Row: libraryRowFor(Item{ProviderID: "tt0903747", Type: Episode, Season: iptr(1), Episode: iptr(1), Title: "Breaking Bad"})},
+	}})
+	for _, want := range []string{
+		`class="type-icon"`,
+		`<title>Movie</title>`,
+		`<title>Series</title>`,
+		`<title>Episode</title>`,
+	} {
+		if !strings.Contains(frag, want) {
+			t.Fatalf("expected icon markup %q, got:\n%s", want, frag)
+		}
+	}
+	if strings.Contains(frag, `<td>movie</td>`) || strings.Contains(frag, `<td>series</td>`) || strings.Contains(frag, `<td>episode</td>`) {
+		t.Fatalf("type text must be replaced by icons, got:\n%s", frag)
+	}
+}
+
 func TestItemsGroupRow(t *testing.T) {
 	rep := libraryRowFor(Item{ProviderID: "tt0903747", Type: Episode, Title: "Breaking Bad", PosterURL: metahubPoster("tt0903747")})
 	ep := libraryRowFor(Item{ProviderID: "tt0903747", Type: Episode, Title: "Breaking Bad", Season: iptr(1), Episode: iptr(2)})

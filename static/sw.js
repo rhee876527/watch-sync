@@ -1,4 +1,4 @@
-const CACHE = 'watch-sync-v2';
+const CACHE = 'watch-sync-v3';
 const SHELL = ['/', '/app.css', '/datastar.js', '/manifest.json', '/icon.svg'];
 
 self.addEventListener('install', (e) => {

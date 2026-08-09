@@ -130,8 +130,39 @@ func parseTemplates() *template.Template {
 		"metahubBackground": metahubBackground,
 		"optFallback":       optFallback,
 		"posterFallback":    posterFallback,
+		"typeIcon":          typeIcon,
 	})
 	return template.Must(t.Parse(fragTemplates))
+}
+
+// typeIcon renders a dim inline SVG for a media type value — movie / series /
+// episode — used across the items table and detail modal kicker. Text is
+// replaced by a subtle, muted glyph; the readable name lives in the SVG
+// <title> for tooltips and screen readers.
+func typeIcon(t any) template.HTML {
+	s, ok := t.(string)
+	if !ok {
+		if m, ok := t.(MediaType); ok {
+			s = string(m)
+		} else {
+			s = fmt.Sprint(t)
+		}
+	}
+	var label, inner string
+	switch s {
+	case string(Movie):
+		label, inner = "Movie",
+			`<rect x="2" y="2" width="20" height="20" rx="2.18" ry="2.18"/><line x1="7" y1="2" x2="7" y2="22"/><line x1="17" y1="2" x2="17" y2="22"/><line x1="2" y1="12" x2="22" y2="12"/><line x1="2" y1="7" x2="7" y2="7"/><line x1="2" y1="17" x2="7" y2="17"/><line x1="17" y1="17" x2="22" y2="17"/><line x1="17" y1="7" x2="22" y2="7"/>`
+	case string(Series):
+		label, inner = "Series",
+			`<rect x="2" y="7" width="20" height="15" rx="2" ry="2"/><polyline points="17 2 12 7 7 2"/>`
+	case string(Episode):
+		label, inner = "Episode",
+			`<circle cx="12" cy="12" r="10"/><polygon points="10 8 16 12 10 16 10 8"/>`
+	default:
+		return ""
+	}
+	return template.HTML(`<svg class="type-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" role="img" aria-label="` + label + `"><title>` + label + `</title>` + inner + `</svg>`)
 }
 
 func shortTime(v any) string {

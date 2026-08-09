@@ -46,11 +46,7 @@ const fragTemplates = `
         {{if gt .WatchedCount 0}}<span class="badge ok">{{.WatchedCount}}/{{.Count}} watched</span>{{end}}
       </div>
     </td>
-    <td>series</td>
-    <td>{{srcCell .AnyJellyfin}}</td>
-    <td>{{srcCell .AnyStremio}}</td>
-    <td>{{srcCell .AnyTrakt}}</td>
-    <td>{{if gt .FailedCount 0}}<span class="badge err">{{.FailedCount}} failed</span>{{else}}{{if eq .SyncedCount .Count}}<span class="badge ok">synced</span>{{else}}<span class="muted">pending</span>{{end}}{{end}}</td>
+    <td>{{typeIcon "series"}}</td>
   </tr>
   {{range .Episodes}}
   <tr class="clickable ep" data-show="$open['{{$pid}}']" data-on:click="$detail = true; if ($detailLoaded !== '{{.Key}}') { $detailLoaded = '{{.Key}}'; $detailLoading = true; @get('/partials/detail?key=' + encodeURIComponent('{{.Key}}')); } else { @get('/partials/live?key=' + encodeURIComponent('{{.Key}}')); }">
@@ -58,18 +54,14 @@ const fragTemplates = `
     <td>
       <div class="item-title{{if not .Watched}} dim{{end}}">{{if .Season}}S{{.Season}}E{{.Episode}}{{end}}{{if and .Season .Title}} · {{.Title}}{{end}}</div>
     </td>
-    <td>episode</td>
-    <td>{{srcCell .InJellyfin}}</td>
-    <td>{{srcCell .InStremio}}</td>
-    <td>{{srcCell .OnTrakt}}</td>
-    <td>{{if .LastError}}<span class="badge err">✗ {{.LastError}}</span>{{else}}{{if .LastResolution}}{{.LastResolution}}{{else}}<span class="muted">pending</span>{{end}}{{end}}</td>
+    <td>{{typeIcon "episode"}}</td>
   </tr>
   {{end}}
   {{else}}
   <tr class="clickable" data-on:click="$detail = true; if ($detailLoaded !== '{{.Row.Key}}') { $detailLoaded = '{{.Row.Key}}'; $detailLoading = true; @get('/partials/detail?key=' + encodeURIComponent('{{.Row.Key}}')); } else { @get('/partials/live?key=' + encodeURIComponent('{{.Row.Key}}')); }">{{template "itemCells" .Row}}</tr>
   {{end}}
   {{else}}
-  <tr><td colspan="7" class="hint">No items.</td></tr>
+  <tr><td colspan="3" class="hint">No items.</td></tr>
   {{end}}
 {{end}}
 
@@ -99,11 +91,7 @@ const fragTemplates = `
         {{if .Genres}}<span class="muted small">{{.Genres}}</span>{{end}}
       </div>
     </td>
-    <td>{{.Type}}</td>
-    <td>{{srcCell .InJellyfin}}</td>
-    <td>{{srcCell .InStremio}}</td>
-    <td>{{srcCell .OnTrakt}}</td>
-    <td>{{if .LastError}}<span class="badge err">✗ {{.LastError}}</span>{{else}}{{if .LastResolution}}{{.LastResolution}}{{else}}<span class="muted">pending</span>{{end}}{{end}}</td>
+    <td>{{typeIcon .Type}}</td>
 {{end}}
 
 {{define "detail"}}
@@ -115,7 +103,7 @@ const fragTemplates = `
     {{$psrc := .Meta.Poster}}{{if not $psrc}}{{if .Row.PosterURL}}{{$psrc = .Row.PosterURL}}{{else}}{{$psrc = metahubPoster .Row.ProviderID}}{{end}}{{end}}
     <img class="meta-poster" src="{{$psrc}}" {{if $fb := optFallback $psrc (posterFallback .Row)}}data-fb="{{$fb}}"{{end}} alt="{{.Row.Title}}">
     <div class="meta-head">
-      <div class="meta-kicker">{{if .HasMeta}}{{.Meta.Type}}{{else}}{{.Row.Type}}{{end}}{{if and .Row.Season (not .IsGroup)}} · S{{.Row.Season}}E{{.Row.Episode}}{{end}}</div>
+      {{if and .Row.Season (not .IsGroup)}}<div class="meta-kicker">S{{.Row.Season}}E{{.Row.Episode}}</div>{{end}}
       <h2>{{.Row.Title}}</h2>
       <div class="meta-badges">
         {{if .Meta.ReleaseInfo}}<span class="badge">{{.Meta.ReleaseInfo}}</span>{{end}}
