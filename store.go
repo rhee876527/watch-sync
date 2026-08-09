@@ -307,6 +307,10 @@ type LibraryRow struct {
 	// Status derived from the per-target ledger.
 	LastResolution string
 	LastError      string
+	// FallbackPoster is the client-side fallback tier for the row's poster,
+	// set at render time when the primary URL is a dead-stick (deleted Jellyfin
+	// item). Not persisted.
+	FallbackPoster string
 	// Cached Cinemeta enrichment (set by the items handler, not the scan).
 	Year   string
 	Rating string

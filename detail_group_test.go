@@ -1,6 +1,7 @@
 package main
 
 import (
+	"net/http"
 	"net/http/httptest"
 	"testing"
 )
@@ -89,6 +90,9 @@ func TestRebasePoster(t *testing.T) {
 	if row.PosterURL != fresh {
 		t.Fatalf("known item: want fresh %q, got %q", fresh, row.PosterURL)
 	}
+	if row.FallbackPoster != "" {
+		t.Fatalf("known item: no tmdb fallback tier expected, got %q", row.FallbackPoster)
+	}
 
 	// Already-fresh poster is untouched.
 	row = rowWith(ep, fresh)
@@ -102,6 +106,9 @@ func TestRebasePoster(t *testing.T) {
 	sv.rebasePoster(&row)
 	if want := metahubPoster("tt0903747"); row.PosterURL != want {
 		t.Fatalf("deleted item: want metahub %q, got %q", want, row.PosterURL)
+	}
+	if want := "/poster/tmdb?imdb=tt0903747"; row.FallbackPoster != want {
+		t.Fatalf("deleted item: want tmdb fallback %q, got %q", want, row.FallbackPoster)
 	}
 
 	// No poster stored: untouched.
@@ -122,5 +129,44 @@ func TestRebasePoster(t *testing.T) {
 	sv2.rebasePoster(&row)
 	if row.PosterURL != stale {
 		t.Fatalf("no pull yet: want unchanged %q, got %q", stale, row.PosterURL)
+	}
+}
+
+func TestTmdbPosterFallback(t *testing.T) {
+	st, err := OpenStore(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	sv := &Server{store: st}
+
+	// Non-IMDb id: rejected without touching any source.
+	rec := httptest.NewRecorder()
+	sv.tmdbPosterFallback(rec, httptest.NewRequest("GET", "/poster/tmdb?imdb=abc", nil))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("invalid imdb: want 400, got %d", rec.Code)
+	}
+
+	// Cached TMDB URL: served as a redirect, no network beyond the cache.
+	const img = "https://image.tmdb.org/t/p/w500/a.jpg"
+	_ = st.SetCache(string(KindTMDbPoster), "tt0000001", []byte(img))
+	rec = httptest.NewRecorder()
+	sv.tmdbPosterFallback(rec, httptest.NewRequest("GET", "/poster/tmdb?imdb=tt0000001", nil))
+	if rec.Code != http.StatusFound {
+		t.Fatalf("cached poster: want 302, got %d", rec.Code)
+	}
+	if got := rec.Header().Get("Location"); got != img {
+		t.Fatalf("cached poster: want redirect %q, got %q", img, got)
+	}
+
+	// Absent from cache and no TMDB key configured: the lookup fails into a
+	// not-found so the client's image loader gives up cleanly.
+	prev := tmdbKey()
+	SetTMDBKey("")
+	rec = httptest.NewRecorder()
+	sv.tmdbPosterFallback(rec, httptest.NewRequest("GET", "/poster/tmdb?imdb=tt0000002", nil))
+	SetTMDBKey(prev)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("uncached/no-key poster: want 404, got %d", rec.Code)
 	}
 }

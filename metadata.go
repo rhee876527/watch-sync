@@ -859,6 +859,20 @@ func tmdbFind(ctx context.Context, imdbID string) (tmdbFindResult, error) {
 	return tmdbFindResult{}, errors.New("tmdb: no result for " + imdbID)
 }
 
+// tmdbPosterURL resolves the image.tmdb.org poster URL for an IMDb id. It is
+// only used by the lazy fallback endpoint (tmdbPosterFallback), never by any
+// prewarm path, and requires the TMDB key.
+func tmdbPosterURL(ctx context.Context, imdbID string) (string, error) {
+	f, err := tmdbFind(ctx, imdbID)
+	if err != nil {
+		return "", err
+	}
+	if f.PosterPath == "" {
+		return "", errors.New("tmdb: no poster for " + imdbID)
+	}
+	return tmdbPosterBase + f.PosterPath, nil
+}
+
 // tmdbFindResult is the shared output of tmdbFind: the TMDB id, its kind, and
 // the basics that don't need a follow-up details call.
 type tmdbFindResult struct {

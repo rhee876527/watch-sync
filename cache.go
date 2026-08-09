@@ -20,6 +20,10 @@ const (
 	KindStaticMeta Kind = "meta"
 	// KindRating covers the IMDb rating, which drifts occasionally.
 	KindRating Kind = "rating"
+	// KindTMDbPoster holds a single image.tmdb.org poster URL per IMDb id,
+	// fetched lazily only when a metahub poster has failed (serve_db.go's
+	// tmdbPosterFallback). No prewarm: it is populated on first use.
+	KindTMDbPoster Kind = "tmdbposter"
 )
 
 // ttlFor returns how long a cache entry of the given kind is considered
@@ -34,6 +38,8 @@ func (s *Store) ttlFor(k Kind) time.Duration {
 		return 15 * 24 * time.Hour
 	case KindRating:
 		return 24 * time.Hour
+	case KindTMDbPoster:
+		return 15 * 24 * time.Hour
 	}
 	return 0
 }

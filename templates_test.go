@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -16,6 +17,20 @@ func renderFrag(t *testing.T, name string, data any) string {
 
 func libraryRowFor(it Item) LibraryRow {
 	return LibraryRow{Item: it}
+}
+
+func TestItemsPosterFallbackTier(t *testing.T) {
+	fb := "/poster/tmdb?imdb=tt0903747"
+	row := libraryRowFor(Item{ProviderID: "tt0903747", Title: "Breaking Bad", PosterURL: metahubPoster("tt0903747")})
+	row.FallbackPoster = fb
+	frag := renderFrag(t, "items", itemsData{Rows: []displayRow{{Row: row}}})
+	want := fmt.Sprintf(`data-fb="%s"`, fb)
+	if !strings.Contains(frag, want) {
+		t.Fatalf("expected data-fb to carry the tmdb fallback tier %q, got:\n%s", want, frag)
+	}
+	if strings.Contains(frag, `data-fb="`+metahubPoster("tt0903747")+`"`) {
+		t.Fatalf("tmdb fallback tier must shadow metahub, got:\n%s", frag)
+	}
 }
 
 func TestOptFallback(t *testing.T) {

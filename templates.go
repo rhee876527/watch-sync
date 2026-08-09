@@ -34,7 +34,7 @@ const fragTemplates = `
   <tr class="clickable ep-group" data-on:click="$detail = true; if ($detailLoaded !== 'g:{{$pid}}') { $detailLoaded = 'g:{{$pid}}'; $detailLoading = true; @get('/partials/detail?provider=' + encodeURIComponent('{{$pid}}')); } else { @get('/partials/live?provider=' + encodeURIComponent('{{$pid}}')); }">
     <td>
       <span class="ep-toggle" data-on:click__stop="$open['{{$pid}}'] = !$open['{{$pid}}']" data-class:open="$open['{{$pid}}']">▸</span>
-      {{if .Row.PosterURL}}<img class="poster" src="{{.Row.PosterURL}}" {{if $fb := optFallback .Row.PosterURL (metahubPoster .Row.ProviderID)}}data-fb="{{$fb}}"{{end}} loading="lazy" alt="">{{else}}<span class="poster"></span>{{end}}
+      {{if .Row.PosterURL}}<img class="poster" src="{{.Row.PosterURL}}" {{if $fb := optFallback .Row.PosterURL (posterFallback .Row)}}data-fb="{{$fb}}"{{end}} loading="lazy" alt="">{{else}}<span class="poster"></span>{{end}}
     </td>
     <td>
       <div class="item-title">{{.Row.Title}}</div>
@@ -90,7 +90,7 @@ const fragTemplates = `
 {{end}}
 
 {{define "itemCells"}}
-    <td>{{if .PosterURL}}<img class="poster" src="{{.PosterURL}}" {{if $fb := optFallback .PosterURL (metahubPoster .ProviderID)}}data-fb="{{$fb}}"{{end}} loading="lazy" alt="">{{else}}<span class="poster"></span>{{end}}</td>
+    <td>{{if .PosterURL}}<img class="poster" src="{{.PosterURL}}" {{if $fb := optFallback .PosterURL (posterFallback .)}}data-fb="{{$fb}}"{{end}} loading="lazy" alt="">{{else}}<span class="poster"></span>{{end}}</td>
     <td>
       <div class="item-title">{{.Title}} {{if .Season}}<span class="muted">S{{.Season}}E{{.Episode}}</span>{{end}}</div>
       <div class="item-meta">
@@ -113,7 +113,7 @@ const fragTemplates = `
     {{$bsrc := .Meta.Background}}{{if not $bsrc}}{{$bsrc = metahubBackground .Row.ProviderID}}{{end}}
     <img class="meta-backdrop" src="{{$bsrc}}" {{if $fb := optFallback $bsrc (metahubBackground .Row.ProviderID)}}data-fb="{{$fb}}"{{end}} alt="" loading="lazy">
     {{$psrc := .Meta.Poster}}{{if not $psrc}}{{if .Row.PosterURL}}{{$psrc = .Row.PosterURL}}{{else}}{{$psrc = metahubPoster .Row.ProviderID}}{{end}}{{end}}
-    <img class="meta-poster" src="{{$psrc}}" {{if $fb := optFallback $psrc (metahubPoster .Row.ProviderID)}}data-fb="{{$fb}}"{{end}} alt="{{.Row.Title}}">
+    <img class="meta-poster" src="{{$psrc}}" {{if $fb := optFallback $psrc (posterFallback .Row)}}data-fb="{{$fb}}"{{end}} alt="{{.Row.Title}}">
     <div class="meta-head">
       <div class="meta-kicker">{{if .HasMeta}}{{.Meta.Type}}{{else}}{{.Row.Type}}{{end}}{{if and .Row.Season (not .IsGroup)}} · S{{.Row.Season}}E{{.Row.Episode}}{{end}}</div>
       <h2>{{.Row.Title}}</h2>

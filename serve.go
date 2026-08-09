@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
@@ -73,8 +74,10 @@ func (s *Server) rebasePoster(r *LibraryRow) {
 		return
 	}
 	// Deleted from the Jellyfin library: fall back to the deterministic
-	// metahub artwork for the (series) IMDb id.
+	// metahub artwork for the (series) IMDb id, with the lazy TMDB image
+	// endpoint as the tier behind it (reached only if metahub fails).
 	r.PosterURL = metahubPoster(r.ProviderID)
+	r.FallbackPoster = "/poster/tmdb?imdb=" + url.QueryEscape(r.ProviderID)
 }
 
 type Server struct {
@@ -126,6 +129,7 @@ func parseTemplates() *template.Template {
 		"metahubPoster":     metahubPoster,
 		"metahubBackground": metahubBackground,
 		"optFallback":       optFallback,
+		"posterFallback":    posterFallback,
 	})
 	return template.Must(t.Parse(fragTemplates))
 }
@@ -194,6 +198,7 @@ func runServe(dbPath, addr string, dev bool) {
 	mux.HandleFunc("GET /partials/logs", sv.partialLogs)
 	mux.HandleFunc("GET /partials/detail", sv.partialDetail)
 	mux.HandleFunc("GET /partials/live", sv.partialLive)
+	mux.HandleFunc("GET /poster/tmdb", sv.tmdbPosterFallback)
 	mux.HandleFunc("POST /actions/sync", sv.runSync)
 	mux.HandleFunc("POST /actions/dry-run", sv.runDryRun)
 	mux.HandleFunc("POST /actions/push", sv.runPush)
@@ -1216,6 +1221,45 @@ func optFallback(src, candidate string) string {
 		return candidate
 	}
 	return ""
+}
+
+// posterFallback resolves the client-side poster fallback tier for a row: the
+// lazy TMDB image endpoint when a rebase set it, else the deterministic metahub
+// artwork (the historical behavior). Empty when neither applies.
+func posterFallback(row LibraryRow) string {
+	if row.FallbackPoster != "" {
+		return row.FallbackPoster
+	}
+	return metahubPoster(row.ProviderID)
+}
+
+// tmdbPosterFallback serves the TMDB-image fallback tier for a library poster.
+// It is only reachable when the primary image (metahub) already failed, so the
+// TMDB API is hit lazily here — there is no prewarm. The resulting image URL is
+// cached (KindTMDbPoster, 15d) and returned as a redirect so the browser loads
+// the image directly. 404 when TMDB has no poster, which lets the client's
+// image loader give up gracefully.
+func (s *Server) tmdbPosterFallback(w http.ResponseWriter, r *http.Request) {
+	imdb := r.URL.Query().Get("imdb")
+	if !strings.HasPrefix(imdb, "tt") {
+		http.Error(w, "invalid imdb", http.StatusBadRequest)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	defer cancel()
+	u, err := s.store.cachedBytes(KindTMDbPoster, imdb, func() ([]byte, error) {
+		url, err := tmdbPosterURL(ctx, imdb)
+		if err != nil {
+			return nil, err
+		}
+		return []byte(url), nil
+	})
+	if err != nil || len(u) == 0 {
+		http.Error(w, "no fallback poster", http.StatusNotFound)
+		return
+	}
+	w.Header().Set("Cache-Control", "public, max-age=86400")
+	http.Redirect(w, r, string(u), http.StatusFound)
 }
 
 func sigJSON(vals map[string]any) template.HTML {
