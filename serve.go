@@ -53,6 +53,30 @@ func (s *Server) jellyfinClient() *Jellyfin {
 	return jf
 }
 
+// rebasePoster swaps a stale Jellyfin poster for the URL the last pull reported
+// (a Jellyfin item id 404s once the item leaves the library, so a stored URL
+// from an earlier pull goes dead). The edit is render-time only — the DB keeps
+// its copy and the pull keeps refreshing the snapshot. Unchanged before the
+// first successful Jellyfin pull and for posters not hosted on the library.
+func (s *Server) rebasePoster(r *LibraryRow) {
+	if r.PosterURL == "" {
+		return
+	}
+	posters, pulled := s.store.JellyfinPosters()
+	if !pulled {
+		return
+	}
+	if fresh, ok := posters[r.Item.Key()]; ok {
+		if fresh != "" && fresh != r.PosterURL {
+			r.PosterURL = fresh
+		}
+		return
+	}
+	// Deleted from the Jellyfin library: fall back to the deterministic
+	// metahub artwork for the (series) IMDb id.
+	r.PosterURL = metahubPoster(r.ProviderID)
+}
+
 type Server struct {
 	store *Store
 	eng   *Engine
@@ -491,6 +515,10 @@ func (s *Server) partialItems(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), 500)
 		return
 	}
+	// Point dead Jellyfin posters at fresh artwork before forming display rows.
+	for i := range rows {
+		s.rebasePoster(&rows[i])
+	}
 	// Collapse episodes into series rows only in the unfiltered default view;
 	// any active filter shows the raw per-episode rows so it stays exact.
 	display := collapseEpisodes(rows, sig.Status == "" && sig.Type == "" && sig.Query == "")
@@ -594,6 +622,9 @@ func (s *Server) detailDataFor(r *http.Request) (detailData, bool, error) {
 		if len(rows) == 0 {
 			return d, false, nil
 		}
+		for i := range rows {
+			s.rebasePoster(&rows[i])
+		}
 		d.IsGroup = len(rows) > 1
 		d.GroupCount = len(rows)
 		d.GroupWatched = watchedCount(rows)
@@ -604,6 +635,7 @@ func (s *Server) detailDataFor(r *http.Request) (detailData, bool, error) {
 	if err != nil {
 		return d, false, err
 	}
+	s.rebasePoster(&row)
 	d.Row = row
 	return d, ok, nil
 }

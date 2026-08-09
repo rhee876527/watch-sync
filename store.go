@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strconv"
+	"sync"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -98,6 +99,15 @@ CREATE TABLE IF NOT EXISTS stremio_baseline (
 
 type Store struct {
 	db *sql.DB
+
+	// snapshot of the last successful Jellyfin pull's item key → poster URL
+	// map, used to rebase stale Jellyfin-hosted posters at render time (an
+	// item deleted from the Jellyfin library leaves its old id 404ing).
+	// Clients are rebuilt per pull, so the snapshot lives here on the one
+	// shared instance instead of on a short-lived Jellyfin client.
+	postersMu sync.RWMutex
+	jfPosters map[string]string
+	jfPulled  bool
 }
 
 func OpenStore(path string) (*Store, error) {
@@ -118,6 +128,31 @@ func OpenStore(path string) (*Store, error) {
 }
 
 func (s *Store) Close() error { return s.db.Close() }
+
+// SetJellyfinPosters stores the item key → poster URL snapshot of one Jellyfin
+// pull. Items deleted from the Jellyfin library drop out of the map, so their
+// stored poster URLs can be rebased to fallback artwork at render time.
+func (s *Store) SetJellyfinPosters(items []Item) {
+	m := make(map[string]string, len(items))
+	for _, it := range items {
+		if it.PosterURL != "" {
+			m[it.Key()] = it.PosterURL
+		}
+	}
+	s.postersMu.Lock()
+	s.jfPosters = m
+	s.jfPulled = true
+	s.postersMu.Unlock()
+}
+
+// JellyfinPosters returns the last pull's poster snapshot and whether any pull
+// has run yet. ok is false only before the first successful Jellyfin pull;
+// missing keys in the returned map mean the item is no longer in the library.
+func (s *Store) JellyfinPosters() (map[string]string, bool) {
+	s.postersMu.RLock()
+	defer s.postersMu.RUnlock()
+	return s.jfPosters, s.jfPulled
+}
 
 func now() string { return time.Now().UTC().Format(time.RFC3339) }
 

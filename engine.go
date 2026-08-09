@@ -69,6 +69,11 @@ func (e *Engine) Run(ctx context.Context, dryRun bool) *RunResult {
 			res.Lines = append(res.Lines, fmt.Sprintf("✗ %s merge: %v", name, err))
 			continue
 		}
+		if name == "jellyfin" {
+			// Snapshot the fresh poster URLs on the shared store so serve-time
+			// rebase can drop items deleted since the previous pull.
+			e.Store.SetJellyfinPosters(items)
+		}
 		res.Lines = append(res.Lines, fmt.Sprintf("✓ %s: %d items pulled", name, len(items)))
 	}
 	for _, name := range []string{"jellyfin", "stremio"} {
