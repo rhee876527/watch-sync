@@ -3,6 +3,7 @@ package main
 import (
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"testing"
 )
 
@@ -129,6 +130,51 @@ func TestRebasePoster(t *testing.T) {
 	sv2.rebasePoster(&row)
 	if row.PosterURL != stale {
 		t.Fatalf("no pull yet: want unchanged %q, got %q", stale, row.PosterURL)
+	}
+}
+
+func TestPersistJellyfinPosters(t *testing.T) {
+	live := "http://jf.test/Items/live/Images/Primary?api_key=k"
+	db := filepath.Join(t.TempDir(), "test.db")
+	st, err := OpenStore(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.SetJellyfinPosters([]Item{
+		{ProviderID: "tt0903747", Type: Episode, Season: iptr(1), Episode: iptr(1), PosterURL: live},
+		{ProviderID: "tt0111161", Type: Movie, PosterURL: "http://jf.test/Items/dead/Images/Primary?api_key=k"},
+	})
+	// A later pull drops one item; the snapshot must obey that deletion.
+	st.SetJellyfinPosters([]Item{
+		{ProviderID: "tt0903747", Type: Episode, Season: iptr(1), Episode: iptr(1), PosterURL: live},
+	})
+	st.Close()
+
+	// A reopened process keeps the last pull's snapshot armed from the first render.
+	st2, err := OpenStore(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st2.Close()
+	got, pulled := st2.JellyfinPosters()
+	if !pulled {
+		t.Fatal("reopened store should have the poster snapshot armed")
+	}
+	if got["episode:tt0903747:1:1"] != live {
+		t.Fatalf("live item lost across reopen: %+v", got)
+	}
+	if _, ok := got["movie:tt0111161"]; ok {
+		t.Fatalf("deleted item must stay dropped after reopen: %+v", got)
+	}
+
+	// A brand-new store has never pulled: snapshot stays unarmed.
+	st3, err := OpenStore(filepath.Join(t.TempDir(), "fresh.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st3.Close()
+	if _, pulled := st3.JellyfinPosters(); pulled {
+		t.Fatal("fresh store should report no jellyfin pull yet")
 	}
 }
 

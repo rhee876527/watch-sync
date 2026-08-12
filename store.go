@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"log"
 	"strconv"
 	"sync"
 	"time"
@@ -95,6 +96,14 @@ CREATE TABLE IF NOT EXISTS stremio_baseline (
   payload    TEXT NOT NULL,   -- JSON {mask:[episode video ids], ts:RFC3339|""}
   updated_at TEXT NOT NULL
 ) STRICT;
+
+-- Jellyfin's last successful pull's item key → poster URL snapshot, persisted
+-- so the render-time poster rebase stays armed across restarts instead of being
+-- forgotten (and re-earned only after the first pull) on every process start.
+CREATE TABLE IF NOT EXISTS jellyfin_posters (
+  item_key   TEXT PRIMARY KEY,
+  poster_url TEXT NOT NULL
+) STRICT;
 `
 
 type Store struct {
@@ -124,14 +133,45 @@ func OpenStore(path string) (*Store, error) {
 	// whatever the old 24h metadata table held (treated as static meta).
 	_, _ = db.Exec(`INSERT OR IGNORE INTO cache(kind, cache_key, payload, fetched_at)
 		SELECT 'meta', meta_key, payload, fetched_at FROM metadata`)
-	return &Store{db: db}, nil
+	st := &Store{db: db, jfPosters: map[string]string{}}
+	n, err := st.loadJellyfinPosters()
+	if err != nil {
+		db.Close()
+		return nil, fmt.Errorf("load jellyfin posters: %w", err)
+	}
+	if n > 0 {
+		st.jfPulled = true
+	}
+	return st, nil
 }
 
 func (s *Store) Close() error { return s.db.Close() }
 
+// loadJellyfinPosters reads the persisted poster snapshot back at startup so
+// the render-time rebase is armed from the first render. jfPulled is derived
+// from row presence: an empty table still means "no successful pull on record".
+func (s *Store) loadJellyfinPosters() (int, error) {
+	rows, err := s.db.Query(`SELECT item_key, poster_url FROM jellyfin_posters`)
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+	n := 0
+	for rows.Next() {
+		var k, v string
+		if err := rows.Scan(&k, &v); err != nil {
+			return 0, err
+		}
+		s.jfPosters[k] = v
+		n++
+	}
+	return n, rows.Err()
+}
+
 // SetJellyfinPosters stores the item key → poster URL snapshot of one Jellyfin
-// pull. Items deleted from the Jellyfin library drop out of the map, so their
-// stored poster URLs can be rebased to fallback artwork at render time.
+// pull, both in memory and in the jellyfin_posters table (so it survives
+// restarts). Items deleted from the Jellyfin library drop out of the map, so
+// their stored poster URLs can be rebased to fallback artwork at render time.
 func (s *Store) SetJellyfinPosters(items []Item) {
 	m := make(map[string]string, len(items))
 	for _, it := range items {
@@ -139,10 +179,36 @@ func (s *Store) SetJellyfinPosters(items []Item) {
 			m[it.Key()] = it.PosterURL
 		}
 	}
+	if err := s.replaceJellyfinPosters(m); err != nil {
+		log.Printf("jellyfin posters persist: %v", err)
+	}
 	s.postersMu.Lock()
 	s.jfPosters = m
 	s.jfPulled = true
 	s.postersMu.Unlock()
+}
+
+// replaceJellyfinPosters replaces the persisted snapshot in one transaction.
+func (s *Store) replaceJellyfinPosters(m map[string]string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`DELETE FROM jellyfin_posters`); err != nil {
+		return err
+	}
+	st, err := tx.Prepare(`INSERT INTO jellyfin_posters(item_key, poster_url) VALUES(?,?)`)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	for k, v := range m {
+		if _, err := st.Exec(k, v); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 // JellyfinPosters returns the last pull's poster snapshot and whether any pull
