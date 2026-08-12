@@ -240,7 +240,7 @@ func (j *Jellyfin) entryToItem(ctx context.Context, e jfEntry) (Item, bool) {
 		ms := *e.RunTimeTicks / 10000
 		it.DurationMS = &ms
 	}
-	it.PosterURL = j.URL + "/Items/" + e.ID + "/Images/Primary?api_key=" + url.QueryEscape(j.APIKey)
+	it.PosterURL = j.URL + "/Items/" + e.ID + "/Images/Primary?api_key=" + url.QueryEscape(j.APIKey) + "&maxWidth=256"
 
 	j.idx[key] = jfid
 	return it, true
