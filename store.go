@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -24,6 +25,7 @@ CREATE TABLE IF NOT EXISTS settings (
 
 CREATE TABLE IF NOT EXISTS synced_items (
   sync_key          TEXT PRIMARY KEY,
+  item_key          TEXT,
   target            TEXT NOT NULL,
   provider_id       TEXT NOT NULL,
   media_type        TEXT NOT NULL CHECK (media_type IN ('movie','series','episode')),
@@ -46,6 +48,13 @@ CREATE TABLE IF NOT EXISTS synced_items (
 ) STRICT;
 
 CREATE INDEX IF NOT EXISTS idx_synced_target ON synced_items(target);
+
+-- Plain index backing the per-item ledger lookups in libraryBaseQ. The
+-- item_key column is the sync_key with its "{target}:" prefix stripped
+-- (model.go SyncKey), populated by UpsertSynced and backfilled at startup
+-- (OpenStore). An expression index on the substr() form is NOT used by the
+-- planner inside correlated subqueries, so we materialize the key instead.
+CREATE INDEX IF NOT EXISTS idx_synced_item_key ON synced_items(item_key);
 
 CREATE TABLE IF NOT EXISTS library_items (
   item_key             TEXT PRIMARY KEY,
@@ -137,6 +146,30 @@ func OpenStore(path string) (*Store, error) {
 	// exclusively a data-export ZIP import (trakt_zip.go). Idempotent; the rows
 	// are gone after the first startup.
 	_, _ = db.Exec(`DELETE FROM settings WHERE key IN ('trakt.client_id', 'trakt.access_token')`)
+	// Migration: materialize synced_items.item_key (= sync_key minus the
+	// "{target}:" prefix) so the libraryBaseQ ledger lookups join on a plain
+	// index instead of scanning the whole ledger per library row. Idempotent:
+	// the ALTER runs only when the column is missing, the backfill touches only
+	// NULL rows, and the old expression index (never used by the planner) is
+	// dropped in favor of the plain one.
+	if !hasColumn(db, "synced_items", "item_key") {
+		if _, err := db.Exec(`ALTER TABLE synced_items ADD COLUMN item_key TEXT`); err != nil {
+			db.Close()
+			return nil, fmt.Errorf("migrate synced_items.item_key: %w", err)
+		}
+	}
+	if _, err := db.Exec(`UPDATE synced_items SET item_key = substr(sync_key, instr(sync_key, ':') + 1) WHERE item_key IS NULL`); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("backfill synced_items.item_key: %w", err)
+	}
+	if _, err := db.Exec(`DROP INDEX IF EXISTS idx_synced_item_key`); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("drop legacy ledger index: %w", err)
+	}
+	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_synced_item_key ON synced_items(item_key)`); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("index synced_items.item_key: %w", err)
+	}
 	st := &Store{db: db, jfPosters: map[string]string{}}
 	n, err := st.loadJellyfinPosters()
 	if err != nil {
@@ -339,23 +372,40 @@ func (s *Store) UpsertLibrary(src string, items []Item) error {
 // UnwatchKeys scans a freshly pulled batch against the source's own stored
 // column before merging, and returns the item keys that flipped watched→
 // unwatched (fresh data wins). Called before UpsertLibrary so the previous
-// state is still visible. Items not yet in the library are not "flips".
+// state is still visible. Items not yet in the library are not "flips". The
+// stored watched set is loaded with one query per source and intersected in
+// memory, instead of issuing a per-item SELECT.
 func (s *Store) UnwatchKeys(src string, items []Item) (map[string]bool, error) {
 	out := map[string]bool{}
+	candidates := make([]string, 0, len(items))
 	for _, it := range items {
 		if it.Watched {
 			continue
 		}
-		var w sql.NullInt64
-		err := s.db.QueryRow(`SELECT `+src+`_watched FROM library_items WHERE item_key = ?`, it.Key()).Scan(&w)
-		if err == sql.ErrNoRows {
-			continue
-		}
-		if err != nil {
+		candidates = append(candidates, it.Key())
+	}
+	if len(candidates) == 0 {
+		return out, nil
+	}
+	rows, err := s.db.Query(`SELECT item_key FROM library_items WHERE ` + src + `_watched = 1`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	watched := map[string]bool{}
+	for rows.Next() {
+		var k string
+		if err := rows.Scan(&k); err != nil {
 			return nil, err
 		}
-		if w.Valid && w.Int64 == 1 {
-			out[it.Key()] = true
+		watched[k] = true
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	for _, k := range candidates {
+		if watched[k] {
+			out[k] = true
 		}
 	}
 	return out, nil
@@ -392,8 +442,8 @@ const libraryBaseQ = `SELECT li.item_key, li.provider_id, li.media_type, li.seas
   li.jellyfin_watched, li.jellyfin_position_ms, li.jellyfin_played_at,
   li.stremio_watched, li.stremio_position_ms, li.stremio_played_at,
   li.trakt_watched, li.trakt_played_at,
-  (SELECT last_resolution FROM synced_items s WHERE s.sync_key LIKE '%:'||li.item_key ORDER BY s.updated_at DESC LIMIT 1) AS last_resolution,
-  (SELECT last_error FROM synced_items s WHERE s.sync_key LIKE '%:'||li.item_key AND s.last_error IS NOT NULL ORDER BY s.updated_at DESC LIMIT 1) AS last_error
+  (SELECT last_resolution FROM synced_items s WHERE s.item_key = li.item_key ORDER BY s.updated_at DESC LIMIT 1) AS last_resolution,
+  (SELECT last_error FROM synced_items s WHERE s.item_key = li.item_key AND s.last_error IS NOT NULL ORDER BY s.updated_at DESC LIMIT 1) AS last_error
 FROM library_items li`
 
 func (s *Store) ListLibrary(status, mtype, query string) ([]LibraryRow, error) {
@@ -411,7 +461,7 @@ func (s *Store) ListLibrary(status, mtype, query string) ([]LibraryRow, error) {
 	if status != "" {
 		// pending / synced / failed / skipped — derived from the per-target
 		// ledger (sync_key = "{target}:"||item_key).
-		match := `s.sync_key LIKE '%:'||li.item_key`
+		match := `s.item_key = li.item_key`
 		switch status {
 		case "pending":
 			conds = append(conds, `NOT EXISTS (SELECT 1 FROM synced_items s WHERE `+match+`)`)
@@ -539,6 +589,65 @@ func (s *Store) GetMeta(key string) (CinMeta, time.Time, bool, error) {
 	return m, t, true, nil
 }
 
+// BatchMeta is the batched form of GetMeta + GetCache(KindRating): it loads the
+// static-meta and rating cache payloads for a set of item keys with two bulk
+// IN queries instead of two round-trips per key. Entries missing from the cache
+// are simply absent from the returned maps (same semantics as per-key reads).
+// Used by the Items render so a full-library refresh is a handful of queries
+// rather than thousands.
+func (s *Store) BatchMeta(keys []string) (map[string]CinMeta, map[string]string, error) {
+	meta := map[string]CinMeta{}
+	ratings := map[string]string{}
+	if len(keys) == 0 {
+		return meta, ratings, nil
+	}
+	var err error
+	for _, chunk := range chunkStrs(keys, 500) {
+		if err = s.scanCacheChunk(string(KindStaticMeta), chunk, func(k string, b []byte) {
+			var m CinMeta
+			if json.Unmarshal(b, &m) == nil {
+				meta[k] = m
+			}
+		}); err != nil {
+			return nil, nil, err
+		}
+	}
+	for _, chunk := range chunkStrs(keys, 500) {
+		if err = s.scanCacheChunk(string(KindRating), chunk, func(k string, b []byte) {
+			ratings[k] = string(b)
+		}); err != nil {
+			return nil, nil, err
+		}
+	}
+	return meta, ratings, nil
+}
+
+// scanCacheChunk runs one SELECT over a cache kind restricted to the chunk's
+// keys and calls fn for every row.
+func (s *Store) scanCacheChunk(kind string, keys []string, fn func(key string, payload []byte)) error {
+	ph := make([]string, len(keys))
+	args := make([]any, 0, len(keys)+1)
+	args = append(args, kind)
+	for i, k := range keys {
+		ph[i] = "?"
+		args = append(args, k)
+	}
+	rows, err := s.db.Query(`SELECT cache_key, payload FROM cache WHERE kind = ? AND cache_key IN (`+join(ph, ",")+`)`, args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var k string
+		var b []byte
+		if err := rows.Scan(&k, &b); err != nil {
+			return err
+		}
+		fn(k, b)
+	}
+	return rows.Err()
+}
+
 func (s *Store) SetMeta(key string, m CinMeta) error {
 	b, err := json.Marshal(m)
 	if err != nil {
@@ -648,17 +757,17 @@ type SyncedRow struct {
 
 func (s *Store) UpsertSynced(r SyncedRow) error {
 	_, err := s.db.Exec(`INSERT INTO synced_items(
-		sync_key, target, provider_id, media_type, season, episode, push_kind,
+		sync_key, item_key, target, provider_id, media_type, season, episode, push_kind,
 		last_push_at, src_watched, src_played_at, src_position_ms,
 		last_resolution, resolved_at, retries, last_error, created_at, updated_at)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(sync_key) DO UPDATE SET
 		push_kind=excluded.push_kind, last_push_at=excluded.last_push_at,
 		src_watched=excluded.src_watched, src_played_at=excluded.src_played_at,
 		src_position_ms=excluded.src_position_ms,
 		last_resolution=excluded.last_resolution, resolved_at=excluded.resolved_at,
 		retries=excluded.retries, last_error=excluded.last_error, updated_at=excluded.updated_at`,
-		r.SyncKey, r.Target, r.ProviderID, r.MediaType,
+		r.SyncKey, itemKeyOf(r.SyncKey), r.Target, r.ProviderID, r.MediaType,
 		nullInt(r.Season), nullInt(r.Episode), r.PushKind,
 		strOrNull(r.LastPushAt), r.SrcWatched, strOrNull(r.SrcPlayedAt), r.SrcPositionMs,
 		strOrNull(r.LastResolution), strOrNull(r.ResolvedAt), r.Retries, strOrNull(r.LastError),
@@ -694,6 +803,25 @@ func (s *Store) Reset() error {
 }
 
 // helpers
+
+// itemKeyOf strips the "{target}:" prefix from a ledger sync_key
+// (model.go SyncKey), yielding the library item_key it belongs to.
+func itemKeyOf(syncKey string) string {
+	if i := strings.Index(syncKey, ":"); i >= 0 {
+		return syncKey[i+1:]
+	}
+	return syncKey
+}
+
+// hasColumn reports whether a table has a column (for one-time ALTER migrations).
+func hasColumn(db *sql.DB, table, column string) bool {
+	rows, err := db.Query(`SELECT 1 FROM pragma_table_info(?) WHERE name = ?`, table, column)
+	if err != nil {
+		return false
+	}
+	defer rows.Close()
+	return rows.Next()
+}
 
 func nullInt(p *int) any {
 	if p == nil {
@@ -761,6 +889,20 @@ func maxPos(av int64, avOK bool, bv int64, bvOK bool) *int64 {
 		}
 	}
 	return best
+}
+
+// chunkStrs splits ss into runs of at most n elements (SQLite's per-statement
+// variable cap, kept comfortably under SQLITE_MAX_VARIABLE_NUMBER).
+func chunkStrs(ss []string, n int) [][]string {
+	var out [][]string
+	for i := 0; i < len(ss); i += n {
+		end := i + n
+		if end > len(ss) {
+			end = len(ss)
+		}
+		out = append(out, ss[i:end])
+	}
+	return out
 }
 
 func join(ss []string, sep string) string {

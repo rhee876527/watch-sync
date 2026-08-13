@@ -561,10 +561,19 @@ func (s *Server) partialItems(w http.ResponseWriter, r *http.Request) {
 	// Enrich rows with cached Cinemeta metadata (no live fetches here — the
 	// cache is primed by the detail view and, in demo mode, at startup).
 	// Group members share one provider-id meta key, so the representative row
-	// covers the whole group.
+	// covers the whole group. Cache reads are batched (two bulk IN queries)
+	// instead of one GetMeta+GetCache round-trip per row.
+	metaKeys := make([]string, 0, len(display))
+	for i := range display {
+		metaKeys = append(metaKeys, itemMetaKey(display[i].Row.Item))
+	}
+	metaMap, ratingMap, err := s.store.BatchMeta(metaKeys)
+	if err != nil {
+		log.Printf("items meta batch: %v", err)
+	}
 	for i := range display {
 		key := itemMetaKey(display[i].Row.Item)
-		if m, _, ok, _ := s.store.GetMeta(key); ok {
+		if m, ok := metaMap[key]; ok {
 			display[i].Row.Year = m.ReleaseInfo
 			display[i].Row.Genres = strings.Join(m.Genres, " · ")
 			display[i].Row.Rating = m.ImdbRating
@@ -583,8 +592,8 @@ func (s *Server) partialItems(w http.ResponseWriter, r *http.Request) {
 		}
 		// Prefer the shorter-TTL rating cache when present; the static
 		// blob's embedded rating is only a fallback.
-		if rb, _, ok, _ := s.store.GetCache(string(KindRating), key); ok {
-			display[i].Row.Rating = string(rb)
+		if r, ok := ratingMap[key]; ok {
+			display[i].Row.Rating = r
 		}
 	}
 	// The default /all view ranks by recent watch activity (newest first), with
@@ -1189,7 +1198,17 @@ func (s *Server) partialLogs(w http.ResponseWriter, r *http.Request) {
 
 // ---- persistence helpers ----
 
+// maxPersistLines bounds the run log stored under "_last_run": steady-state
+// syncs emit ~7k per-item lines, and every page render re-reads and parses
+// that blob, so persisting only the tail keeps requests cheap while the
+// run summary (counts, duration, tail) stays intact.
+const maxPersistLines = 500
+
 func (s *Server) persistRun(res *RunResult) error {
+	lines := res.Lines
+	if len(lines) > maxPersistLines {
+		lines = lines[len(lines)-maxPersistLines:]
+	}
 	rec := struct {
 		StartedAt string
 		Duration  int64
@@ -1203,7 +1222,7 @@ func (s *Server) persistRun(res *RunResult) error {
 		Duration:  int64(res.Duration),
 		Pulled:    res.Pulled, Pushed: res.Pushed,
 		Skipped: res.Skipped, Failed: res.Failed,
-		Lines: res.Lines,
+		Lines: lines,
 	}
 	return s.store.SetSetting("_last_run", rec)
 }

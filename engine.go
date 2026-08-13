@@ -174,7 +174,9 @@ func (e *Engine) pushTarget(ctx context.Context, target Service, kind string, dr
 			// played_at date must not re-trigger a no-op "push" on later runs.
 			if !it.Watched && !wantsPositionWrite(it) {
 				res.Skipped++
-				_ = e.Store.UpsertSynced(guardRow(key, name, it, prev))
+				if guardNeeded(prev, cur, known) {
+					_ = e.Store.UpsertSynced(guardRow(key, name, it, prev))
+				}
 				res.Lines = append(res.Lines, fmt.Sprintf("⤳ %s %s: unchanged", name, it.Title))
 				continue
 			}
@@ -192,7 +194,9 @@ func (e *Engine) pushTarget(ctx context.Context, target Service, kind string, dr
 			// new baseline so the loop stays broken run-over-run.
 			if targetWatched(row, name) && !wantsPositionWrite(it) {
 				res.Skipped++
-				_ = e.Store.UpsertSynced(guardRow(key, name, it, prev))
+				if guardNeeded(prev, cur, known) {
+					_ = e.Store.UpsertSynced(guardRow(key, name, it, prev))
+				}
 				res.Lines = append(res.Lines, fmt.Sprintf("⤳ %s %s: unchanged", name, it.Title))
 				continue
 			}
@@ -311,6 +315,14 @@ func guardRow(key, target string, it Item, prev SyncedRow) SyncedRow {
 	r.LastResolution = "target"
 	r.LastPushAt = ""
 	return r
+}
+
+// guardNeeded reports whether the skip path should re-record the ledger row.
+// A skip only needs a write when the fingerprint moved since the last baseline
+// (or no baseline exists yet) or the previous resolution wasn't already
+// "target" — a pure no-op re-stamp would only burn an UPDATE per row per run.
+func guardNeeded(prev, cur SyncedRow, known bool) bool {
+	return !known || changed(cur, prev) || prev.LastResolution != "target"
 }
 
 // writeUnwatch mirrors a fresh-data unwatch: it clears the watched flag on the
