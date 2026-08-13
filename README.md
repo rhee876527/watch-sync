@@ -10,13 +10,14 @@ Usage:
   watch-sync sync          pull all sources, run enabled auto-push (forward-only)
   watch-sync dry-run       show pending changes only
   watch-sync report        emit the merged watch/collection report
-  watch-sync import-trakt  one-shot Trakt history import
+  watch-sync import-trakt -file <zip>   one-shot Trakt ZIP history import
   watch-sync push <from> <to> [--mirror]   manual push (--mirror is destructive)
   watch-sync serve         start the local PWA web UI (config surface)
   watch-sync reset         clear synced_items + library_items (keeps settings)
 
 Flags:  -db <path>   sqlite database (default: $WATCH_SYNC_DB or ./watch-sync.db)
         -dev         use seeded demo services (no real credentials needed)
+        -file <zip>  Trakt data-export ZIP (import-trakt)
 ```
 
 The easiest way to configure the services is the local web UI:
@@ -122,83 +123,44 @@ episode's release date. See `schema.md` → `stremio_baseline`.
 
 Optional and **read-only**: it imports your watched history into the library
 view (`import-trakt` / the *Import Trakt history* button). Trakt is never a
-push target. You need a Trakt **Client ID** and an OAuth **access token**.
+push target. No API keys or OAuth are needed — watch-sync reads a **data export
+ZIP** that Trakt generates for you.
 
-### Fields
-
-| Setting                | Required | Notes                                        |
-| ---------------------- | -------- | -------------------------------------------- |
-| `trakt.client_id`      | yes      | From your Trakt API application              |
-| `trakt.access_token`   | yes      | From the OAuth device flow (see below)       |
-
-### Step 1 — Create a Trakt API app (get the Client ID)
+### Step 1 — Export your Trakt data
 
 1. Sign in at https://trakt.tv/ .
-2. Go to **Settings → Your API Apps** (https://app.trakt.tv/settings/apps/api).
-3. Click the **+ New Application** button.
-4. Fill in the form:
-   - **Name**: e.g. `watch-sync`
-   - **Redirect URI**: for a personal CLI tool use `urn:ietf:wg:oauth:2.0:oob`
-     (out-of-band), or `http://localhost`. The URI is case-sensitive and must
-     match exactly what you use during the OAuth exchange below.
-5. Submit. The app page shows your **Client ID** (and Client Secret). Copy the
-   **Client ID** into `trakt.client_id`. watch-sync does not need the secret.
+2. Go to **Settings → Your Data** (https://app.trakt.tv/settings/data).
+3. Click **Export now**. Trakt builds a ZIP of JSON files (watch history,
+   ratings, watchlist, etc.).
+4. Download the ZIP. The export is regenerable at most once per day.
 
-> **Note (August 2026):** Trakt temporarily paused registration of *new* API
-> apps for free accounts to curb API abuse; existing apps keep working and
-> access is expected to return. If the "new app" page errors out, this is the
-> reason — not a problem with watch-sync.
+### Step 2 — Import it
 
-### Step 2 — Get an access token (OAuth device flow)
+Either upload the ZIP in the web UI (**Actions → Import Trakt history**), or
+from the CLI:
 
-The token is per-account and lets watch-sync read *your* history. Use the
-device flow from a terminal:
-
-1. Start the flow (replace `YOUR_CLIENT_ID`):
-
-   ```sh
-   curl -X POST https://api.trakt.tv/oauth/device/code \
-     -H "Content-Type: application/json" \
-     -d '{"client_id":"YOUR_CLIENT_ID"}'
-   ```
-
-2. The JSON reply contains `user_code`, `verification_url`, `device_code`,
-   `interval` and `expires_in`.
-
-3. Visit `verification_url` in a browser, enter the `user_code`, and approve
-   the app.
-
-4. Poll until authorized (repeat at `interval` seconds; the code expires after
-   `expires_in`):
-
-   ```sh
-   curl -X POST https://api.trakt.tv/oauth/device/token \
-     -H "Content-Type: application/json" \
-     -d '{"client_id":"YOUR_CLIENT_ID","client_secret":"YOUR_CLIENT_SECRET","device_code":"DEVICE_CODE"}'
-   ```
-
-5. On success you get `access_token`, `refresh_token` and `expires_in`.
-
-Paste the `access_token` into `trakt.access_token`.
+```sh
+./watch-sync import-trakt -file trakt-export.zip
+```
 
 ### Notes
 
-- An access token is valid for **7 days** and is then revoked. Keep the
-  `refresh_token`: you can mint a new access token without re-authorizing:
+- The import is **one-shot and additive**: it reads only the watched-history
+  files in the ZIP (`watched-history-N.json` / `watched-movies-N.json`,
+  also tolerating the `history-*` / `watched_history` naming some exports use)
+  and upserts movies + per-episode watches into the library keyed by IMDb id,
+  stamped as "watched on Trakt". Show-level `watched-shows.json` records are
+  never used without per-episode metadata — a show only imports through its
+  episodes. Re-importing the same ZIP is a no-op; re-importing a fresh export
+  after a rewatch updates the watch date. Items with no IMDb id are skipped.
+- Ratings, watchlist, collection, lists, `watched-playback.json` (paused state,
+  no watch time), and `hidden-progress-*.json` are ignored.
+- Imported items stay in the library view even if Jellyfin/Stremio never had
+  them, marked with Trakt provenance.
+- There is no live Trakt integration, no access token (they expire after 7
+  days), no rate limits, and nothing is ever pushed to Trakt.
 
-  ```sh
-  curl -X POST https://api.trakt.tv/oauth/token \
-    -H "Content-Type: application/json" \
-    -d '{"client_id":"YOUR_CLIENT_ID","client_secret":"YOUR_CLIENT_SECRET","refresh_token":"REFRESH_TOKEN","grant_type":"refresh_token"}'
-  ```
-
-- watch-sync reads the `/sync/watched/movies` and `/sync/watched/shows`
-  endpoints (2-page limited, 1000 calls / 5 min budget). It caches
-  `last_updated_at` so repeated imports only pick up new items.
-- Rate limits return HTTP 429 with a `Retry-After` header, which watch-sync
-  honors automatically.
-
-Docs: https://docs.trakt.tv/ · Create an app: https://app.trakt.tv/settings/apps/api/new
+Docs: https://docs.trakt.tv/ · Data export: https://app.trakt.tv/settings/data
 
 ---
 
@@ -220,7 +182,7 @@ go build -o watch-sync .
 # Configure services in the web UI, then:
 ./watch-sync sync          # pull + push in one shot
 ./watch-sync dry-run       # preview without writing
-./watch-sync import-trakt  # one-time history import
+./watch-sync import-trakt -file trakt-export.zip  # one-time history import
 ```
 
 To try it without real credentials, run any command with `-dev` — it uses

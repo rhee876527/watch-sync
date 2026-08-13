@@ -20,8 +20,7 @@ type Service interface {
 
 var ErrNotImplemented = errors.New("not implemented")
 
-// ClientsFromSettings builds the configured service clients. Trakt gets the
-// store so its import cursor (last_updated_at) can be cached (PRD §6.3).
+// ClientsFromSettings builds the configured service clients.
 func ClientsFromSettings(settings map[string]json.RawMessage, store *Store) []Service {
 	var out []Service
 
@@ -45,17 +44,6 @@ func ClientsFromSettings(settings map[string]json.RawMessage, store *Store) []Se
 	}
 	if stremio.Configured() {
 		out = append(out, stremio)
-	}
-
-	trakt := &Trakt{Store: store}
-	if v, ok := settings["trakt.client_id"]; ok {
-		_ = unmarshal(v, &trakt.ClientID)
-	}
-	if v, ok := settings["trakt.access_token"]; ok {
-		_ = unmarshal(v, &trakt.AccessToken)
-	}
-	if trakt.Configured() {
-		out = append(out, trakt)
 	}
 	return out
 }

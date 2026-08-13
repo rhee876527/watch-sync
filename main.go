@@ -24,9 +24,10 @@ func main() {
 		db := fs.String("db", defaultDB(), "sqlite database path")
 		dev := fs.Bool("dev", false, "use seeded demo services instead of real ones")
 		noCache := fs.Bool("no-cache", false, "disable the content cache (always refetch metadata)")
+		traktZip := fs.String("file", "", "path to a Trakt data-export ZIP (import-trakt)")
 		fs.Parse(args)
 		metaCacheDisabled = *noCache
-		runSimple(cmd, *db, *dev)
+		runSimple(cmd, *db, *dev, *traktZip)
 	case "push":
 		fs := flag.NewFlagSet("push", flag.ExitOnError)
 		db := fs.String("db", defaultDB(), "sqlite database path")
@@ -85,7 +86,7 @@ func newEngine(dbPath string, dev bool) (*Engine, *Store, error) {
 	return eng, st, nil
 }
 
-func runSimple(cmd, dbPath string, dev bool) {
+func runSimple(cmd, dbPath string, dev bool, traktZip string) {
 	eng, st, err := newEngine(dbPath, dev)
 	if err != nil {
 		log.Fatalf("open %s: %v", dbPath, err)
@@ -116,18 +117,14 @@ func runSimple(cmd, dbPath string, dev bool) {
 		fmt.Printf("done in %s: pulled=%d pushed=%d skipped=%d failed=%d\n",
 			res.Duration.Round(0), res.Pulled, res.Pushed, res.Skipped, res.Failed)
 	case "import-trakt":
-		c, ok := eng.Client("trakt")
-		if !ok {
-			log.Fatalf("trakt not configured (see settings in the UI)")
+		if traktZip == "" {
+			log.Fatalf("import-trakt needs -file <path>: the export ZIP from trakt.tv → Settings → Data → Export now")
 		}
-		items, err := c.Pull(ctx)
+		n, err := importTraktZip(traktZip, st)
 		if err != nil {
 			log.Fatalf("trakt import: %v", err)
 		}
-		if err := st.UpsertLibrary("trakt", items); err != nil {
-			log.Fatalf("trakt merge: %v", err)
-		}
-		fmt.Printf("imported %d trakt items\n", len(items))
+		fmt.Printf("imported %d trakt items\n", n)
 	}
 }
 
@@ -164,7 +161,7 @@ Usage:
   watch-sync sync          pull all sources, run enabled auto-push (forward-only)
   watch-sync dry-run       show pending changes only
   watch-sync report        emit the merged watch/collection report
-  watch-sync import-trakt  one-shot Trakt history import
+  watch-sync import-trakt -file <zip>   one-shot Trakt ZIP history import
   watch-sync push <from> <to> [--mirror]   manual push (--mirror is destructive)
   watch-sync serve         start the local PWA web UI (config surface)
   watch-sync reset         clear synced_items + library_items (keeps settings)
@@ -173,5 +170,6 @@ Flags:  -db <path>   sqlite database (default: $WATCH_SYNC_DB or ./watch-sync.db
         -dev         use seeded demo services (no real credentials needed)
         -no-cache    disable the content cache: every read refetches metadata
                      from the live sources (dev use)
+        -file <path> Trakt data-export ZIP (required for import-trakt)
 `)
 }

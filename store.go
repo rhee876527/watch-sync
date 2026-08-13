@@ -133,6 +133,10 @@ func OpenStore(path string) (*Store, error) {
 	// whatever the old 24h metadata table held (treated as static meta).
 	_, _ = db.Exec(`INSERT OR IGNORE INTO cache(kind, cache_key, payload, fetched_at)
 		SELECT 'meta', meta_key, payload, fetched_at FROM metadata`)
+	// One-time migration: drop the Trakt OAuth settings now that Trakt sync is
+	// exclusively a data-export ZIP import (trakt_zip.go). Idempotent; the rows
+	// are gone after the first startup.
+	_, _ = db.Exec(`DELETE FROM settings WHERE key IN ('trakt.client_id', 'trakt.access_token')`)
 	st := &Store{db: db, jfPosters: map[string]string{}}
 	n, err := st.loadJellyfinPosters()
 	if err != nil {

@@ -47,7 +47,7 @@ func (e *Engine) Run(ctx context.Context, dryRun bool) *RunResult {
 	// the source's own stored column before merging, so the previous state is
 	// still visible). Keyed by source → item_key.
 	flips := map[string]map[string]bool{}
-	for _, name := range []string{"jellyfin", "stremio", "trakt"} {
+	for _, name := range []string{"jellyfin", "stremio"} {
 		c, ok := e.Client(name)
 		if !ok {
 			continue

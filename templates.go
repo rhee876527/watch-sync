@@ -223,9 +223,12 @@ const fragTemplates = `
 
 <div class="card">
   <h2>Trakt</h2>
-  <p class="hint">One-shot read-only import of watched history into the library view.</p>
-  <button data-on:click="@post('/actions/import-trakt')" data-indicator:traktBusy>Import Trakt history</button>
-  <span id="trakt-spinner" class="spinner" data-show="$traktBusy"></span>
+  <p class="hint">One-shot read-only import of watched history. Export your data once at trakt.tv → Settings → Data → <strong>Export now</strong> (a ZIP, generated at most once per day), then import it here.</p>
+  <form data-on:submit__prevent="@post('/actions/import-trakt', {contentType: 'form'})" enctype="multipart/form-data">
+    <input type="file" name="trakt_export" accept=".zip,application/zip" required>
+    <button data-indicator:traktBusy>Import Trakt history</button>
+    <span id="trakt-spinner" class="spinner" data-show="$traktBusy"></span>
+  </form>
 </div>
 {{end}}
 
@@ -247,8 +250,7 @@ const fragTemplates = `
 
   <div class="card">
     <h2>Trakt (optional, read-only)</h2>
-    <label class="field"><span>client_id</span><input type="text" data-bind="trakt.client_id"></label>
-    <label class="field"><span>access_token</span><input type="password" data-bind="trakt.access_token"></label>
+    <p class="hint">No keys to configure. Import your watched history on the Actions tab using the export ZIP from trakt.tv → Settings → Data → Export now.</p>
   </div>
 
   <div class="card">

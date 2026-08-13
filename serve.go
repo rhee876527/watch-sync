@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"html/template"
+	"io"
 	"io/fs"
 	"log"
 	"net/http"
@@ -85,6 +86,10 @@ type Server struct {
 	eng   *Engine
 	tmpl  *template.Template
 	token string
+	// dev marks the -dev demo server: the Trakt import handler falls back to
+	// seeded demo history when no export file is uploaded, so the flow stays
+	// exercisable without real credentials.
+	dev bool
 	// runMu serializes engine runs (UI actions vs the auto-sync ticker) so
 	// two runs can never interleave on the single sqlite connection.
 	runMu sync.Mutex
@@ -98,7 +103,7 @@ func NewServer(st *Store, dev bool) *Server {
 	configureTMDB(st)
 	eng := &Engine{Store: st}
 	eng.Client = makeClientFunc(st, dev)
-	return &Server{store: st, eng: eng, tmpl: parseTemplates()}
+	return &Server{store: st, eng: eng, tmpl: parseTemplates(), dev: dev}
 }
 
 // configureTMDB opts the TMDB metadata fallback in/out from the settings-stored
@@ -317,11 +322,6 @@ func (s *Server) health() []healthStatus {
 			hs.OK, hs.Msg = true, "configured"
 		}
 		out = append(out, hs)
-	}
-	// Trakt is a read-only import source (PRD §6.3): never a push target, so it
-	// gets no auto-push status — just a configured marker when wired up.
-	if _, ok := s.eng.Client("trakt"); ok {
-		out = append(out, healthStatus{Service: "trakt", OK: true, Msg: "configured (read-only)"})
 	}
 	// TMDB isn't a push service; it's a metadata fallback, surfaced here so the
 	// settings view confirms the key is wired.
@@ -976,25 +976,55 @@ func (s *Server) runPush(w http.ResponseWriter, r *http.Request) {
 	_ = sse.PatchSignals(mustJSON(map[string]any{"toast": toastMsg(false, res)}))
 }
 
+// runTraktImport accepts the Trakt data-export ZIP (trakt.tv → Settings →
+// Data → Export now) via a multipart upload and merges the watched history
+// into the library. One-shot and read-only: no API keys or token involved.
+// In -dev demo mode, an upload can be omitted and seeded demo history is
+// imported instead so the flow stays exercisable.
 func (s *Server) runTraktImport(w http.ResponseWriter, r *http.Request) {
-	c, ok := s.eng.Client("trakt")
-	if !ok {
-		http.Error(w, "trakt not configured", 400)
-		return
-	}
-	items, err := c.Pull(r.Context())
 	var msg string
-	if err != nil {
-		msg = "✗ trakt import: " + err.Error()
-	} else {
-		s.runMu.Lock()
-		err = s.store.UpsertLibrary("trakt", items)
-		s.runMu.Unlock()
-		if err != nil {
+	r.Body = http.MaxBytesReader(w, r.Body, 256<<20)
+	file, _, err := r.FormFile("trakt_export")
+	switch {
+	case err == http.ErrMissingFile:
+		if !s.dev {
+			msg = "✗ trakt import: no export file uploaded — download the ZIP from trakt.tv → Settings → Data → Export now"
+			break
+		}
+		n := (&demoTrakt{}).items()
+		if err := s.store.UpsertLibrary("trakt", n); err != nil {
 			msg = "✗ trakt merge: " + err.Error()
 		} else {
-			msg = fmt.Sprintf("✓ trakt import: %d items", len(items))
+			msg = fmt.Sprintf("✓ trakt import (demo): %d items", len(n))
 		}
+	case err != nil:
+		http.Error(w, "upload error: "+err.Error(), 400)
+		return
+	default:
+		tmp, err := os.CreateTemp("", "watch-sync-trakt-*.zip")
+		if err != nil {
+			http.Error(w, err.Error(), 500)
+			return
+		}
+		defer os.Remove(tmp.Name())
+		if _, err := io.Copy(tmp, file); err != nil {
+			tmp.Close()
+			http.Error(w, err.Error(), 500)
+			return
+		}
+		if err := tmp.Close(); err != nil {
+			http.Error(w, err.Error(), 500)
+			return
+		}
+		n, err := importTraktZip(tmp.Name(), s.store)
+		if err != nil {
+			msg = "✗ trakt import: " + err.Error()
+		} else {
+			msg = fmt.Sprintf("✓ trakt import: %d items", n)
+		}
+		// Hydrate metadata for the imported rows so posters/ratings show up in
+		// the Items view without opening each detail card.
+		s.prewarmLibrary()
 	}
 	s.patch(w, r, "actions", `<div class="log-lines"><div class="line `+lineClass(msg)+`">`+msg+`</div></div>`)
 }
@@ -1122,7 +1152,7 @@ func intVal(v any) (int, error) {
 func knownSetting(key string) bool {
 	switch key {
 	case "jellyfin.url", "jellyfin.api_key", "jellyfin.user_id", "jellyfin.push",
-		"stremio.auth_key", "stremio.push", "trakt.client_id", "trakt.access_token",
+		"stremio.auth_key", "stremio.push",
 		"tmdb.api_key", "sync_progress", "interval", "token", "theme":
 		return true
 	}
@@ -1216,7 +1246,7 @@ func settingsValues(settings map[string]json.RawMessage) map[string]any {
 		"interval": defaultInterval, "theme": "system", "tmdb.api_key": "",
 	}
 	for k, v := range settings {
-		if strings.HasPrefix(k, "_") {
+		if strings.HasPrefix(k, "_") || !knownSetting(k) {
 			continue
 		}
 		var val any
