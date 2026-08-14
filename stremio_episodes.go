@@ -253,7 +253,7 @@ func (s *Stremio) seriesEpisodes(it *stLibItem) []Item {
 			Season:     &season,
 			Episode:    &ep,
 			Title:      s.seriesName(it),
-			PosterURL:  it.Poster,
+			PosterURL:  posterOrMetahub(it.Poster, it.ID),
 			Watched:    true,
 		}
 		date := curT

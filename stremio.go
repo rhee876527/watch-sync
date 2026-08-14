@@ -244,7 +244,7 @@ func (s *Stremio) Pull(ctx context.Context) ([]Item, error) {
 			ProviderID: id,
 			Type:       MediaType(it.Type),
 			Title:      s.seriesName(it),
-			PosterURL:  it.Poster,
+			PosterURL:  posterOrMetahub(it.Poster, id),
 		}
 		item.Watched = watched
 		if it.State.TimeOffset > 0 {

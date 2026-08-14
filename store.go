@@ -142,6 +142,17 @@ func OpenStore(path string) (*Store, error) {
 			SELECT 'meta', meta_key, CAST(payload AS BLOB), fetched_at FROM metadata`)
 		_, _ = db.Exec(`DROP TABLE IF EXISTS metadata`)
 	}
+	// Poster backfill: rows whose snapshot never received a poster — or had one
+	// wiped by the pre-NULLIF upsert (Stremio/Trakt pulls with empty artwork) —
+	// get the deterministic metahub URL, so the items view never renders a blank
+	// poster cell. Idempotent and self-healing: the WHERE clause leaves any row
+	// that already carries artwork alone, and a later Jellyfin pull overwrites.
+	if _, err := db.Exec(`UPDATE library_items
+		SET poster_url = 'https://images.metahub.space/poster/medium/' || provider_id || '/img'
+		WHERE poster_url IS NULL OR poster_url = ''`); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("backfill posters: %w", err)
+	}
 	st := &Store{db: db, jfPosters: map[string]string{}}
 	n, err := st.loadJellyfinPosters()
 	if err != nil {

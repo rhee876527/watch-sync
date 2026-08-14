@@ -195,7 +195,8 @@ func movieItem(e traktEvent) (Item, bool) {
 	if e.Movie.IDs.Imdb == "" {
 		return Item{}, false
 	}
-	it := Item{ProviderID: e.Movie.IDs.Imdb, Type: Movie, Title: e.Movie.Title, Watched: true}
+	it := Item{ProviderID: e.Movie.IDs.Imdb, Type: Movie, Title: e.Movie.Title, Watched: true,
+		PosterURL: metahubPoster(e.Movie.IDs.Imdb)}
 	t := parseTraktTime(e.changedAt())
 	it.WatchedAt, it.LastPlayedAt = t, t
 	return it, true
@@ -209,7 +210,7 @@ func episodeItem(show *traktItemRef, ep traktEpisode, at string) (Item, bool) {
 	}
 	season, number := ep.Season, ep.Number
 	it := Item{ProviderID: show.IDs.Imdb, Type: Episode, Title: show.Title,
-		Season: &season, Episode: &number, Watched: true}
+		Season: &season, Episode: &number, Watched: true, PosterURL: metahubPoster(show.IDs.Imdb)}
 	t := parseTraktTime(at)
 	it.WatchedAt, it.LastPlayedAt = t, t
 	return it, true

@@ -1177,6 +1177,17 @@ func metahubPoster(imdbID string) string {
 	return "https://images.metahub.space/poster/medium/" + imdbID + "/img"
 }
 
+// posterOrMetahub returns the artwork a source actually carried, else the
+// deterministic metahub poster for the (IMDb) id, so pulls never write an
+// empty poster_url into the library snapshot (Stremio datastore records
+// often omit "poster"; Trakt exports never carry one).
+func posterOrMetahub(poster, imdbID string) string {
+	if poster != "" {
+		return poster
+	}
+	return metahubPoster(imdbID)
+}
+
 // metahubBackground mirrors metahubPoster for the modal backdrop.
 func metahubBackground(imdbID string) string {
 	return "https://images.metahub.space/background/medium/" + imdbID + "/img"

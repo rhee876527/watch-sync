@@ -81,6 +81,19 @@ func (s *Server) rebasePoster(r *LibraryRow) {
 	r.FallbackPoster = "/poster/tmdb?imdb=" + url.QueryEscape(r.ProviderID)
 }
 
+// ensurePoster guarantees every rendered row carries artwork: a row whose
+// stored poster_url is empty gets the deterministic metahub URL for its
+// (IMDb) id, with the lazy TMDB image endpoint as the tier behind it (reached
+// only if metahub fails). Render-time only — the DB keeps its own copy, which
+// the pull-side backfill and the startup migration also keep populated.
+func (s *Server) ensurePoster(r *LibraryRow) {
+	if r.PosterURL != "" {
+		return
+	}
+	r.PosterURL = metahubPoster(r.ProviderID)
+	r.FallbackPoster = "/poster/tmdb?imdb=" + url.QueryEscape(r.ProviderID)
+}
+
 type Server struct {
 	store *Store
 	eng   *Engine
@@ -551,9 +564,11 @@ func (s *Server) partialItems(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), 500)
 		return
 	}
-	// Point dead Jellyfin posters at fresh artwork before forming display rows.
+	// Point dead Jellyfin posters at fresh artwork and guarantee artwork for
+	// rows with no stored poster before forming display rows.
 	for i := range rows {
 		s.rebasePoster(&rows[i])
+		s.ensurePoster(&rows[i])
 	}
 	// Collapse episodes into series rows only in the unfiltered default view;
 	// any active filter shows the raw per-episode rows so it stays exact.
@@ -669,6 +684,7 @@ func (s *Server) detailDataFor(r *http.Request) (detailData, bool, error) {
 		}
 		for i := range rows {
 			s.rebasePoster(&rows[i])
+			s.ensurePoster(&rows[i])
 		}
 		d.IsGroup = len(rows) > 1
 		d.GroupCount = len(rows)
@@ -681,6 +697,7 @@ func (s *Server) detailDataFor(r *http.Request) (detailData, bool, error) {
 		return d, false, err
 	}
 	s.rebasePoster(&row)
+	s.ensurePoster(&row)
 	d.Row = row
 	return d, ok, nil
 }

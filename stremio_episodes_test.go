@@ -107,7 +107,7 @@ func TestStremioPullExpandsWatchedSeries(t *testing.T) {
 			if it.WatchedAt.IsZero() || it.LastPlayedAt.IsZero() {
 				t.Fatalf("episode %v missing last-watched timestamp", epsSeen)
 			}
-			if it.Title != "Test Show" || it.PosterURL != "" {
+			if it.Title != "Test Show" || it.PosterURL != metahubPoster(pid) {
 				t.Fatalf("episode %v wrong title/poster: %q %q", epsSeen, it.Title, it.PosterURL)
 			}
 		}
@@ -148,6 +148,42 @@ func TestStremioPullBackfillsMissingNameFromCache(t *testing.T) {
 	for _, it := range items {
 		if it.Title != "Power Book III: Raising Kanan" {
 			t.Errorf("%s row title = %q, want backfilled show name", it.Type, it.Title)
+		}
+	}
+}
+
+func TestStremioPullBackfillsMissingPoster(t *testing.T) {
+	pid := "tt0000002"
+	eps := [][2]int{{1, 1}, {2, 2}}
+	s := seedStremioSeriesStore(t, pid, eps, map[[2]int]bool{{1, 1}: true, {2, 2}: true})
+	items, err := s.Pull(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(items) != 3 { // series + 2 watched episodes
+		t.Fatalf("expected series + 2 episodes, got %d", len(items))
+	}
+	// The datastore record carries no poster (seed sets none); both the series
+	// row and its episodes must fall back to the deterministic metahub artwork.
+	for _, it := range items {
+		if want := metahubPoster(pid); it.PosterURL != want {
+			t.Errorf("%s row poster = %q, want backfilled %q", it.Type, it.PosterURL, want)
+		}
+	}
+}
+
+func TestStremioPullPosterBackfillNeverOverridesStoredOne(t *testing.T) {
+	pid := "tt0000003"
+	eps := [][2]int{{1, 1}}
+	s := seedStremioSeriesStore(t, pid, eps, map[[2]int]bool{{1, 1}: true})
+	s.lib[pid].Poster = "https://img/p.jpg"
+	items, err := s.Pull(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, it := range items {
+		if it.PosterURL != "https://img/p.jpg" {
+			t.Errorf("%s row poster = %q, want the source poster", it.Type, it.PosterURL)
 		}
 	}
 }

@@ -133,6 +133,33 @@ func TestRebasePoster(t *testing.T) {
 	}
 }
 
+func TestEnsurePoster(t *testing.T) {
+	sv := &Server{}
+	// No stored poster: the row gains the deterministic metahub URL with the
+	// lazy TMDB image endpoint as its fallback tier.
+	row := LibraryRow{Item: Item{ProviderID: "tt0111161", Type: Movie}}
+	sv.ensurePoster(&row)
+	if want := metahubPoster("tt0111161"); row.PosterURL != want {
+		t.Fatalf("empty poster: want metahub %q, got %q", want, row.PosterURL)
+	}
+	if want := "/poster/tmdb?imdb=tt0111161"; row.FallbackPoster != want {
+		t.Fatalf("empty poster: want tmdb fallback %q, got %q", want, row.FallbackPoster)
+	}
+	// A row that already carries artwork is left alone, without a fallback tier.
+	row = LibraryRow{Item: Item{ProviderID: "tt0111161", Type: Movie, PosterURL: "http://x/p.jpg"}}
+	sv.ensurePoster(&row)
+	if row.PosterURL != "http://x/p.jpg" || row.FallbackPoster != "" {
+		t.Fatalf("non-empty poster should be untouched, got %q / %q", row.PosterURL, row.FallbackPoster)
+	}
+	// An already-metahub poster is likewise left alone (its TMDB tier, when
+	// wanted, comes from the rebase path rather than ensurePoster).
+	row = LibraryRow{Item: Item{ProviderID: "tt0111161", Type: Movie, PosterURL: metahubPoster("tt0111161")}}
+	sv.ensurePoster(&row)
+	if row.PosterURL != metahubPoster("tt0111161") || row.FallbackPoster != "" {
+		t.Fatalf("rebase-filled poster should keep its value, got %q / %q", row.PosterURL, row.FallbackPoster)
+	}
+}
+
 func TestPersistJellyfinPosters(t *testing.T) {
 	live := "http://jf.test/Items/live/Images/Primary?api_key=k&maxWidth=256"
 	db := filepath.Join(t.TempDir(), "test.db")
