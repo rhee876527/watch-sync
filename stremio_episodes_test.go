@@ -117,6 +117,41 @@ func TestStremioPullExpandsWatchedSeries(t *testing.T) {
 	}
 }
 
+func TestStremioPullBackfillsMissingNameFromCache(t *testing.T) {
+	st, err := OpenStore(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	pid := "tt0000001"
+	// Stremio datastore items can arrive with an empty "name" (poster present,
+	// title missing). The pull must fall back to the cached Cinemeta title so
+	// it never upserts a blank title that could blank a known one.
+	if err := st.SetMeta(itemMetaKey(Item{ProviderID: pid, Type: Series}), CinMeta{
+		ID: pid, Name: "Power Book III: Raising Kanan",
+		Videos: []CinVideo{{Season: 5, Episode: 1, Title: "Ep", Aired: "2026-01-01T00:00:00Z"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	s := &Stremio{Store: st, lib: map[string]*stLibItem{
+		pid: {ID: pid, Name: "", Type: "series", Poster: "https://img/p.jpg",
+			State: stState{Watched: encodeStremioBitfield(map[string]bool{pid + ":5:1": true}, []string{pid + ":5:1"}),
+				LastWatched: "2026-07-29T17:22:01Z"}},
+	}}
+	items, err := s.Pull(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(items) != 2 {
+		t.Fatalf("expected series + 1 episode, got %d", len(items))
+	}
+	for _, it := range items {
+		if it.Title != "Power Book III: Raising Kanan" {
+			t.Errorf("%s row title = %q, want backfilled show name", it.Type, it.Title)
+		}
+	}
+}
+
 func TestStremioPullNoExpansionWithoutCache(t *testing.T) {
 	st, err := OpenStore(":memory:")
 	if err != nil {

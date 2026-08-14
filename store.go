@@ -320,7 +320,8 @@ func (s *Store) UpsertLibrary(src string, items []Item) error {
 	if hasPosition {
 		insertCols = "item_key, provider_id, media_type, season, episode, title, poster_url, " +
 			col("watched") + ", " + col("position_ms") + ", " + col("played_at") + ", updated_at"
-		updateCols = "title=excluded.title, poster_url=COALESCE(excluded.poster_url, poster_url), " +
+		updateCols = "title=COALESCE(NULLIF(excluded.title, ''), title), " +
+			"poster_url=COALESCE(NULLIF(excluded.poster_url, ''), poster_url), " +
 			col("watched") + "=excluded." + col("watched") + ", " +
 			col("position_ms") + "=excluded." + col("position_ms") + ", " +
 			col("played_at") + "=excluded." + col("played_at") + ", updated_at=excluded.updated_at"
@@ -328,7 +329,8 @@ func (s *Store) UpsertLibrary(src string, items []Item) error {
 	} else {
 		insertCols = "item_key, provider_id, media_type, season, episode, title, poster_url, " +
 			col("watched") + ", " + col("played_at") + ", updated_at"
-		updateCols = "title=excluded.title, poster_url=COALESCE(excluded.poster_url, poster_url), " +
+		updateCols = "title=COALESCE(NULLIF(excluded.title, ''), title), " +
+			"poster_url=COALESCE(NULLIF(excluded.poster_url, ''), poster_url), " +
 			col("watched") + "=excluded." + col("watched") + ", " +
 			col("played_at") + "=excluded." + col("played_at") + ", updated_at=excluded.updated_at"
 		placeholders = "?,?,?,?,?,?,?,?,?,?"

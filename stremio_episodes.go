@@ -252,7 +252,7 @@ func (s *Stremio) seriesEpisodes(it *stLibItem) []Item {
 			Type:       Episode,
 			Season:     &season,
 			Episode:    &ep,
-			Title:      it.Name,
+			Title:      s.seriesName(it),
 			PosterURL:  it.Poster,
 			Watched:    true,
 		}

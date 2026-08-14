@@ -243,7 +243,7 @@ func (s *Stremio) Pull(ctx context.Context) ([]Item, error) {
 		item := Item{
 			ProviderID: id,
 			Type:       MediaType(it.Type),
-			Title:      it.Name,
+			Title:      s.seriesName(it),
 			PosterURL:  it.Poster,
 		}
 		item.Watched = watched
@@ -315,6 +315,27 @@ func (s *Stremio) get(ctx context.Context, it Item) (*stLibItem, error) {
 		return nil, ErrNotInLibrary
 	}
 	return lib, nil
+}
+
+// seriesName returns the library item's own name, falling back to the cached
+// Cinemeta title when the Stremio datastore record carries no name (library
+// items are keyed by _id and "name" is not always populated). Episodes carry
+// the show's name, matching how Jellyfin/trakt rows are titled. Cache-only —
+// a cold cache leaves the title empty rather than blocking the pull on a
+// network fetch, and the merge in UpsertLibrary will never overwrite a known
+// title with an empty one anyway.
+func (s *Stremio) seriesName(it *stLibItem) string {
+	if it.Name != "" {
+		return it.Name
+	}
+	if s.Store == nil {
+		return ""
+	}
+	key := itemMetaKey(Item{ProviderID: it.ID, Type: MediaType(it.Type)})
+	if m, _, ok, err := s.Store.GetMeta(key); err == nil && ok && m.Name != "" {
+		return m.Name
+	}
+	return ""
 }
 
 func (s *Stremio) put(ctx context.Context, it *stLibItem) error {
