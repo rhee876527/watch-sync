@@ -77,12 +77,6 @@ CREATE TABLE IF NOT EXISTS library_items (
 
 CREATE INDEX IF NOT EXISTS idx_library_type ON library_items(media_type);
 
-CREATE TABLE IF NOT EXISTS metadata (
-  meta_key   TEXT PRIMARY KEY,
-  payload    TEXT NOT NULL,
-  fetched_at TEXT NOT NULL
-) STRICT;
-
 -- Generic content cache. Each row is one independently-versioned piece of
 -- content (e.g. static metadata vs. IMDb rating) with its own freshness/ TTL,
 -- chosen centrally in cache.go via ttlFor(). Type names are "meta" and
@@ -138,37 +132,15 @@ func OpenStore(path string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("migrate: %w", err)
 	}
-	// One-time, forwards-compatible migration: seed the generic cache with
-	// whatever the old 24h metadata table held (treated as static meta).
-	_, _ = db.Exec(`INSERT OR IGNORE INTO cache(kind, cache_key, payload, fetched_at)
-		SELECT 'meta', meta_key, payload, fetched_at FROM metadata`)
-	// One-time migration: drop the Trakt OAuth settings now that Trakt sync is
-	// exclusively a data-export ZIP import (trakt_zip.go). Idempotent; the rows
-	// are gone after the first startup.
-	_, _ = db.Exec(`DELETE FROM settings WHERE key IN ('trakt.client_id', 'trakt.access_token')`)
-	// Migration: materialize synced_items.item_key (= sync_key minus the
-	// "{target}:" prefix) so the libraryBaseQ ledger lookups join on a plain
-	// index instead of scanning the whole ledger per library row. Idempotent:
-	// the ALTER runs only when the column is missing, the backfill touches only
-	// NULL rows, and the old expression index (never used by the planner) is
-	// dropped in favor of the plain one.
-	if !hasColumn(db, "synced_items", "item_key") {
-		if _, err := db.Exec(`ALTER TABLE synced_items ADD COLUMN item_key TEXT`); err != nil {
-			db.Close()
-			return nil, fmt.Errorf("migrate synced_items.item_key: %w", err)
-		}
-	}
-	if _, err := db.Exec(`UPDATE synced_items SET item_key = substr(sync_key, instr(sync_key, ':') + 1) WHERE item_key IS NULL`); err != nil {
-		db.Close()
-		return nil, fmt.Errorf("backfill synced_items.item_key: %w", err)
-	}
-	if _, err := db.Exec(`DROP INDEX IF EXISTS idx_synced_item_key`); err != nil {
-		db.Close()
-		return nil, fmt.Errorf("drop legacy ledger index: %w", err)
-	}
-	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_synced_item_key ON synced_items(item_key)`); err != nil {
-		db.Close()
-		return nil, fmt.Errorf("index synced_items.item_key: %w", err)
+	// Legacy-cleanup transition (single release only): fold the retired
+	// `metadata` table into the generic `cache` (treated as static meta), then
+	// drop it. Fresh installs never create `metadata`, so the fold is guarded
+	// by table existence; the trakt_zip.go OAuth keys were retired long ago.
+	// Remove this block once no install carries the legacy `metadata` table.
+	if tableExists(db, "metadata") {
+		_, _ = db.Exec(`INSERT OR IGNORE INTO cache(kind, cache_key, payload, fetched_at)
+			SELECT 'meta', meta_key, CAST(payload AS BLOB), fetched_at FROM metadata`)
+		_, _ = db.Exec(`DROP TABLE IF EXISTS metadata`)
 	}
 	st := &Store{db: db, jfPosters: map[string]string{}}
 	n, err := st.loadJellyfinPosters()
@@ -815,9 +787,10 @@ func itemKeyOf(syncKey string) string {
 	return syncKey
 }
 
-// hasColumn reports whether a table has a column (for one-time ALTER migrations).
-func hasColumn(db *sql.DB, table, column string) bool {
-	rows, err := db.Query(`SELECT 1 FROM pragma_table_info(?) WHERE name = ?`, table, column)
+// tableExists reports whether a table is present (for the legacy `metadata`
+// fold-and-drop transition in OpenStore).
+func tableExists(db *sql.DB, table string) bool {
+	rows, err := db.Query(`SELECT 1 FROM sqlite_master WHERE type='table' AND name=?`, table)
 	if err != nil {
 		return false
 	}
