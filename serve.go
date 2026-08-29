@@ -309,7 +309,7 @@ type healthStatus struct {
 	Msg     string
 	Push    bool
 	// HasPush gates the auto-push badge: only push-capable services (Jellyfin,
-	// Stremio) render it. Metadata-only and read-only sources (TMDB, Trakt)
+	// Stremio) render it. Metadata-only and read-only sources (TMDB)
 	// show status without an auto-push label.
 	HasPush bool
 }
