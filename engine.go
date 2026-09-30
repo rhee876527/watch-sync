@@ -20,6 +20,21 @@ type Engine struct {
 // never retried) rather than a real failure.
 var ErrNotInLibrary = errors.New("item not in library")
 
+// Backoff for re-attempting ledger rows that carry a LastError (transient
+// push failures). A row whose fingerprint hasn't moved since the failure is
+// normally skipped as "unchanged"; retryDue re-arms it once the wait below
+// has elapsed so auto-sync self-clears instead of fossilizing the error.
+const (
+	// retryBase is the wait after the first consecutive failure; it doubles
+	// per consecutive failure (failRow increments Retries).
+	retryBase = time.Hour
+	// retryMax caps the wait between re-attempts.
+	retryMax = 24 * time.Hour
+	// retryCap bounds consecutive failures: past this many, the row is probed
+	// at most once per retryMax (kept displayed, never spamming runs).
+	retryCap = 10
+)
+
 type RunResult struct {
 	StartedAt  time.Time
 	Duration   time.Duration
@@ -181,8 +196,11 @@ func (e *Engine) pushTarget(ctx context.Context, target Service, kind string, dr
 				continue
 			}
 			// Forward-only (no stack change): if nothing changed since the
-			// baseline fingerprint → skip (fix-watch-date-loop.md §4).
-			if known && !changed(cur, prev) {
+			// baseline fingerprint → skip (fix-watch-date-loop.md §4). The one
+			// exception is a row carrying a push error whose backoff has
+			// expired: re-arm it so a transient failure is re-attempted and a
+			// success clears it (or a fresh failure refreshes it).
+			if known && !changed(cur, prev) && !retryDue(prev) {
 				res.Skipped++
 				res.Lines = append(res.Lines, fmt.Sprintf("⤳ %s %s: unchanged", name, it.Title))
 				continue
@@ -399,6 +417,30 @@ func changed(cur, prev SyncedRow) bool {
 		return true
 	}
 	return false
+}
+
+// retryDue reports whether a ledger row that carries a push error should be
+// re-attempted now. Healthy rows (no LastError) are never due — the caller
+// keeps its existing skip behavior for them. For errored rows, UpdatedAt is
+// the last failure time (only failRow writes rows with LastError set; every
+// other ledger write clears it), so the wait grows exponentially with the
+// consecutive-failure count and parks at retryMax past retryCap.
+func retryDue(prev SyncedRow) bool {
+	if prev.LastError == "" {
+		return false
+	}
+	wait := retryMax
+	if prev.Retries < retryCap {
+		wait = retryBase << prev.Retries
+		if wait <= 0 || wait > retryMax {
+			wait = retryMax
+		}
+	}
+	lastFail, err := time.Parse(time.RFC3339, prev.UpdatedAt)
+	if err != nil {
+		return true // fail-open: one attempt, then failRow stamps a good time
+	}
+	return time.Since(lastFail) >= wait
 }
 
 func verb(kind string) string {

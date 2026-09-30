@@ -738,6 +738,7 @@ type SyncedRow struct {
 	ResolvedAt      string
 	Retries         int
 	LastError       string
+	UpdatedAt       string
 }
 
 func (s *Store) UpsertSynced(r SyncedRow) error {
@@ -762,7 +763,7 @@ func (s *Store) UpsertSynced(r SyncedRow) error {
 
 func (s *Store) SyncedKeys(target string) (map[string]SyncedRow, error) {
 	rows, err := s.db.Query(`SELECT sync_key, push_kind, last_push_at, src_watched,
-		src_played_at, src_position_ms, last_resolution, retries, last_error
+		src_played_at, src_position_ms, last_resolution, retries, last_error, updated_at
 		FROM synced_items WHERE target = ?`, target)
 	if err != nil {
 		return nil, err
@@ -771,12 +772,13 @@ func (s *Store) SyncedKeys(target string) (map[string]SyncedRow, error) {
 	out := map[string]SyncedRow{}
 	for rows.Next() {
 		var r SyncedRow
-		var played, res, lerr, pushed sql.NullString
+		var played, res, lerr, pushed, updated sql.NullString
 		if err := rows.Scan(&r.SyncKey, &r.PushKind, &pushed, &r.SrcWatched,
-			&played, &r.SrcPositionMs, &res, &r.Retries, &lerr); err != nil {
+			&played, &r.SrcPositionMs, &res, &r.Retries, &lerr, &updated); err != nil {
 			return nil, err
 		}
 		r.LastPushAt, r.SrcPlayedAt, r.LastResolution, r.LastError = pushed.String, played.String, res.String, lerr.String
+		r.UpdatedAt = updated.String
 		out[r.SyncKey] = r
 	}
 	return out, rows.Err()
