@@ -408,3 +408,43 @@ tr.ep .item-title.dim { color: var(--muted); }
 
   button, .pager-btn { -webkit-tap-highlight-color: transparent; }
 }
+
+/* ---- login page ---- */
+.login-page {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 1rem;
+  padding: 2rem 1.5rem;
+  max-width: 24rem;
+  margin: 0 auto;
+}
+.login-page form.row { width: 100%; }
+.login-page input[type="password"] {
+  flex: 1;
+  padding: .55rem .7rem;
+  font: inherit;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--card);
+  color: var(--fg);
+}
+.login-page input[type="password"]:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+/* ---- nav logout ---- */
+.logout {
+  flex-shrink: 0;
+  text-decoration: none;
+  color: var(--muted);
+  border: 1px solid transparent;
+  background: transparent;
+  padding: .4rem .5rem;
+  border-radius: 8px;
+  font: inherit;
+}
+.logout:hover { color: var(--fg); border-color: var(--border); }

@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#3b82f6">
+<title>watch-sync · sign in</title>
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<div class="login-page">
+  <div class="brand">
+    <span class="dot dot-live"></span>
+    <h1>watch-sync</h1>
+  </div>
+  <p class="hint">This host requires a UI token. Find it under Settings → Security on a logged-in device.</p>
+  {{if .Err}}<p class="badge err">{{.Err}}</p>{{end}}
+  <form method="POST" action="/login" class="row">
+    <input type="password" name="token" placeholder="UI token" autocomplete="current-password" autofocus>
+    <button class="primary" type="submit">Sign in</button>
+  </form>
+</div>
+</body>
+</html>

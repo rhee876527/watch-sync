@@ -239,25 +239,41 @@ func runServe(dbPath, addr string, dev bool) {
 	mux.Handle("GET /manifest.json", http.FileServer(http.FS(staticFS)))
 	mux.Handle("GET /sw.js", http.FileServer(http.FS(staticFS)))
 	mux.Handle("GET /icon.svg", http.FileServer(http.FS(staticFS)))
-	mux.HandleFunc("GET /", sv.shell)
-	mux.HandleFunc("GET /partials/dashboard", sv.partialDashboard)
-	mux.HandleFunc("GET /partials/items", sv.partialItems)
-	mux.HandleFunc("GET /partials/actions", sv.partialActions)
-	mux.HandleFunc("GET /partials/settings", sv.partialSettings)
-	mux.HandleFunc("GET /partials/logs", sv.partialLogs)
-	mux.HandleFunc("GET /partials/detail", sv.partialDetail)
-	mux.HandleFunc("GET /partials/live", sv.partialLive)
-	mux.HandleFunc("GET /poster/tmdb", sv.tmdbPosterFallback)
-	mux.HandleFunc("POST /actions/sync", sv.runSync)
-	mux.HandleFunc("POST /actions/dry-run", sv.runDryRun)
-	mux.HandleFunc("POST /actions/push", sv.runPush)
-	mux.HandleFunc("POST /actions/toggle-push", sv.togglePush)
-	mux.HandleFunc("POST /actions/import-trakt", sv.runTraktImport)
-	mux.HandleFunc("POST /settings/save", sv.saveSettings)
+	mux.HandleFunc("GET /logout", sv.logout)
+	mux.HandleFunc("GET /login", sv.showLogin)
+	mux.HandleFunc("POST /login", sv.login)
+
+	// tokenAuth wraps every non-static route. The shell itself never checks
+	// auth: callers without valid credentials never make it past this
+	// middleware — browsers get the login page, everything else gets
+	// 401 + WWW-Authenticate.
+	authedMux := http.NewServeMux()
+	authedMux.HandleFunc("GET /", sv.shell)
+	authedMux.HandleFunc("GET /partials/dashboard", sv.partialDashboard)
+	authedMux.HandleFunc("GET /partials/items", sv.partialItems)
+	authedMux.HandleFunc("GET /partials/actions", sv.partialActions)
+	authedMux.HandleFunc("GET /partials/settings", sv.partialSettings)
+	authedMux.HandleFunc("GET /partials/logs", sv.partialLogs)
+	authedMux.HandleFunc("GET /partials/detail", sv.partialDetail)
+	authedMux.HandleFunc("GET /partials/live", sv.partialLive)
+	authedMux.HandleFunc("GET /poster/tmdb", sv.tmdbPosterFallback)
+	authedMux.HandleFunc("POST /actions/sync", sv.runSync)
+	authedMux.HandleFunc("POST /actions/dry-run", sv.runDryRun)
+	authedMux.HandleFunc("POST /actions/push", sv.runPush)
+	authedMux.HandleFunc("POST /actions/toggle-push", sv.togglePush)
+	authedMux.HandleFunc("POST /actions/import-trakt", sv.runTraktImport)
+	authedMux.HandleFunc("POST /settings/save", sv.saveSettings)
+	mux.Handle("/", sv.tokenAuth(authedMux))
 
 	fmt.Printf("watch-sync serve: http://%s\n", addr)
 	log.Fatal(http.ListenAndServe(addr, mux))
 }
+
+const (
+	sessionCookie = "watch-sync-session"
+	tokenHeader   = "X-Watch-Sync-Token"
+	sessionTTL    = 24 * time.Hour
+)
 
 func (s *Server) loadToken() {
 	if v, ok, _ := s.store.GetSetting("token"); ok {
@@ -266,24 +282,162 @@ func (s *Server) loadToken() {
 }
 
 // requestToken is the UI token guard for shared hosts (frontend.md §Security).
+// Accepted order: HTTP header, query string, session cookie. The query and
+// header forms let the server stay usable from a plain curl/browser tab
+// without the login dance; the cookie form is what the login page sets so a
+// shared-host deployment doesn't leak the token into URLs/referrers/history.
 func (s *Server) requestToken(r *http.Request) string {
+	if t := r.Header.Get(tokenHeader); t != "" {
+		return t
+	}
 	if t := r.URL.Query().Get("token"); t != "" {
 		return t
 	}
-	return r.Header.Get("X-Watch-Sync-Token")
+	if c, err := r.Cookie(sessionCookie); err == nil && c.Value != "" {
+		return c.Value
+	}
+	return ""
+}
+
+func (s *Server) tokenSet() bool { return s.token != "" }
+
+// tokenAuth is the outer guard for every protected route. Assets (css/js/svg/
+// manifest/sw.js) and the login flow itself are excluded by the caller — the
+// mux routes below are registered via authedMux.
+func (s *Server) tokenAuth(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if s.token == "" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if s.requestToken(r) != s.token {
+			s.requireAuth(w, r)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// requireAuth handles unauthenticated access. GET requests with a textual
+// Accept render the login page (HTTP 401 so proxies/tools don't cache the
+// credentials prompt as a soft-200); anything else gets 401 + WWW-Authenticate.
+func (s *Server) requireAuth(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet && htmlAccept(r.Header.Get("Accept")) {
+		s.renderLogin(w, http.StatusUnauthorized, "")
+		return
+	}
+	w.Header().Set("WWW-Authenticate", `Bearer realm="watch-sync"`)
+	http.Error(w, "unauthorized", http.StatusUnauthorized)
+}
+
+func htmlAccept(h string) bool {
+	if h == "" {
+		return true
+	}
+	return strings.Contains(strings.ToLower(h), "text/html")
+}
+
+// showLogin is GET /login: a direct visit. Already-authed (or token-unset)
+// browsers bounce straight to the shell; everyone else gets a fresh (200)
+// login form. The 401 status is reserved for the requireAuth gate and failed
+// attempts so those responses are never mistaken for cacheable content.
+func (s *Server) showLogin(w http.ResponseWriter, r *http.Request) {
+	if !s.tokenSet() || s.requestToken(r) == s.token {
+		http.Redirect(w, r, "/", http.StatusSeeOther)
+		return
+	}
+	s.renderLogin(w, http.StatusOK, "")
+}
+
+// login is POST /login. It accepts the token via form field, query param, or
+// X-Watch-Sync-Token header. On success it sets the session cookie and
+// redirects to "/"; on failure it re-renders the login page (401) with a hint.
+func (s *Server) login(w http.ResponseWriter, r *http.Request) {
+	if !s.tokenSet() {
+		http.Redirect(w, r, "/", http.StatusSeeOther)
+		return
+	}
+	tok := r.Header.Get(tokenHeader)
+	if tok == "" {
+		tok = r.URL.Query().Get("token")
+	}
+	if tok == "" {
+		_ = r.ParseForm()
+		tok = r.Form.Get("token")
+	}
+	if tok != "" && tok == s.token {
+		setSessionCookie(w, tok)
+		http.Redirect(w, r, "/", http.StatusSeeOther)
+		return
+	}
+	s.renderLogin(w, http.StatusUnauthorized, "Wrong token — try again.")
+}
+
+func setSessionCookie(w http.ResponseWriter, tok string) {
+	// HttpOnly: JS (and the inline shell scripts) can never read the token
+	// back out; the browser attaches it to same-origin requests on its own,
+	// which is exactly what the Datastar fragment fetches need. SameSite=Lax
+	// keeps cross-site form posts from riding the session. Secure stays false
+	// because the server binds 127.0.0.1 (frontend.md §Stack); terminate TLS
+	// in front for shared-host exposure.
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookie,
+		Value:    tok,
+		Path:     "/",
+		MaxAge:   int(sessionTTL.Seconds()),
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		Secure:   false,
+	})
+}
+
+// logout clears the session cookie. Kept GET so a plain <a> in the nav
+// suffices; logout is intentionally not idempotency-guarded.
+func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
+	clearSessionCookie(w)
+	if s.token == "" {
+		http.Redirect(w, r, "/", http.StatusSeeOther)
+		return
+	}
+	// Re-render the login page so the user lands somewhere coherent.
+	s.requireAuth(w, r)
+}
+
+func clearSessionCookie(w http.ResponseWriter) {
+	http.SetCookie(w, &http.Cookie{
+		Name: sessionCookie, Value: "", Path: "/",
+		MaxAge: -1, HttpOnly: true, SameSite: http.SameSiteLaxMode,
+	})
+}
+
+// noStoreCache stamps every response that might contain per-user data (the
+// shell, login page, settings fragments) with Cache-Control: no-store so
+// shared-host deployments and browser history/CSP proxies never hold a
+// plaintext token snapshot. Static assets and SSE fragments stay cacheable.
+func noStoreCache(w http.ResponseWriter) {
+	w.Header().Set("Cache-Control", "no-store")
 }
 
 // ---- shell ----
 
 func (s *Server) shell(w http.ResponseWriter, r *http.Request) {
+	// Auth is enforced by the outer tokenAuth middleware (see runServe). The
+	// shell itself just renders: callers arriving without valid credentials
+	// never make it past tokenAuth.requireAuth.
+	noStoreCache(w)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	body, _ := fs.ReadFile(staticFS, "index.html")
 	t := template.Must(template.New("index").Parse(string(body)))
-	var qs string
-	if s.token != "" {
-		qs = "?token=" + s.token
-	}
-	_ = t.Execute(w, map[string]string{"TokenQS": qs})
+	_ = t.Execute(w, nil)
+}
+
+func (s *Server) renderLogin(w http.ResponseWriter, status int, errMsg string) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	body, _ := fs.ReadFile(staticFS, "login.html")
+	t := template.Must(template.New("login").Parse(string(body)))
+	w.WriteHeader(status)
+	_ = t.Execute(w, map[string]string{"Err": errMsg})
 }
 
 // ---- helpers ----

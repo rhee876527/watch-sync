@@ -11,7 +11,7 @@
 <script type="module" src="/datastar.js"></script>
 </head>
 <body
-  data-signals='{"tab":"dashboard","status":"","type":"","query":"","page":1,"syncBusy":false,"pushBusy":false,"traktBusy":false,"settingsBusy":false,"showMirror":false,"confirmed":"","detail":false,"detailLoaded":"","detailLoading":false,"open":{},"toast":"","target":"","_token":""}'
+  data-signals='{"tab":"dashboard","status":"","type":"","query":"","page":1,"syncBusy":false,"pushBusy":false,"traktBusy":false,"settingsBusy":false,"showMirror":false,"confirmed":"","detail":false,"detailLoaded":"","detailLoading":false,"open":{},"toast":"","target":""}'
   data-init="@get('/partials/dashboard'); @get('/partials/items'); @get('/partials/actions'); @get('/partials/settings'); @get('/partials/logs')"
 >
 <header>
@@ -25,6 +25,7 @@
     <button data-on:click="$tab = 'actions'" data-class:active="$tab === 'actions'">Actions</button>
     <button data-on:click="$tab = 'settings'" data-class:active="$tab === 'settings'">Settings</button>
     <button data-on:click="$tab = 'logs'" data-class:active="$tab === 'logs'">Logs</button>
+    <a href="/logout" class="logout">Logout</a>
   </nav>
 </header>
 
