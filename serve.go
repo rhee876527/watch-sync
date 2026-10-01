@@ -281,7 +281,10 @@ func runServe(dbPath, addr string, dev bool) {
 const (
 	sessionCookie = "watch-sync-session"
 	tokenHeader   = "X-Watch-Sync-Token"
-	sessionTTL    = 24 * time.Hour
+	// sessionTTL is the session lifetime: ~3 months. It slides — every
+	// request presenting the valid session cookie re-issues it for another
+	// full TTL (see tokenAuth), so an active user never ages out.
+	sessionTTL = 90 * 24 * time.Hour
 )
 
 // Login brute-force guard: more than loginFailLimit wrong tokens from one IP
@@ -431,6 +434,15 @@ func (s *Server) tokenAuth(next http.Handler) http.Handler {
 		if s.requestToken(r) != s.token {
 			s.requireAuth(w, r)
 			return
+		}
+		// Sliding renewal: presenting the valid session cookie counts as
+		// logging in again, so push the expiry out another full TTL. Only
+		// cookie sessions renew — header/query callers (curl, scripts) never
+		// get a cookie minted behind their back, and a stale cookie alongside
+		// a valid query/header is left alone. Set before delegating so the
+		// header lands even if the inner handler streams (SSE).
+		if c, err := r.Cookie(sessionCookie); err == nil && c.Value == s.token {
+			setSessionCookie(w, s.token)
 		}
 		next.ServeHTTP(w, r)
 	})

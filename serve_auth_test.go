@@ -343,3 +343,81 @@ func TestClientIPFallsBackToRemoteAddr(t *testing.T) {
 		t.Fatalf("want RemoteAddr host, got %q", got)
 	}
 }
+
+func sessionCookieFromRec(t *testing.T, rec *httptest.ResponseRecorder) *http.Cookie {
+	t.Helper()
+	for _, c := range rec.Result().Cookies() {
+		if c.Name == sessionCookie {
+			return c
+		}
+	}
+	return nil
+}
+
+func TestSessionTTLIsThreeMonths(t *testing.T) {
+	if sessionTTL != 90*24*time.Hour {
+		t.Fatalf("sessionTTL should be ~3 months (90d), got %v", sessionTTL)
+	}
+}
+
+func TestLoginSetsThreeMonthCookie(t *testing.T) {
+	sv := newAuthTestServer(t, testToken)
+	rec := doLoginAs(t, sv, "10.9.9.10", testToken)
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("want 303, got %d", rec.Code)
+	}
+	c := sessionCookieFromRec(t, rec)
+	if c == nil {
+		t.Fatal("login must set a session cookie")
+	}
+	if c.MaxAge != int(sessionTTL.Seconds()) {
+		t.Fatalf("cookie MaxAge should be a full TTL (%d), got %d", int(sessionTTL.Seconds()), c.MaxAge)
+	}
+}
+
+func TestCookieSessionRenewsOnRequest(t *testing.T) {
+	sv := newAuthTestServer(t, testToken)
+	req := httptest.NewRequest("GET", "/partials/dashboard", nil)
+	req.AddCookie(&http.Cookie{Name: sessionCookie, Value: testToken})
+	rec := httptest.NewRecorder()
+	authedGate(t, sv).ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("want 200, got %d", rec.Code)
+	}
+	c := sessionCookieFromRec(t, rec)
+	if c == nil {
+		t.Fatal("cookie-authed request must re-issue the session cookie (sliding renewal)")
+	}
+	if c.MaxAge != int(sessionTTL.Seconds()) {
+		t.Fatalf("renewed cookie MaxAge should be a full TTL (%d), got %d", int(sessionTTL.Seconds()), c.MaxAge)
+	}
+}
+
+func TestQueryAuthDoesNotMintCookie(t *testing.T) {
+	sv := newAuthTestServer(t, testToken)
+	req := httptest.NewRequest("GET", "/?token="+url.QueryEscape(testToken), nil)
+	rec := httptest.NewRecorder()
+	authedGate(t, sv).ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("want 200, got %d", rec.Code)
+	}
+	if c := sessionCookieFromRec(t, rec); c != nil {
+		t.Fatal("query-authed request must not mint a session cookie")
+	}
+}
+
+func TestStaleCookieNotRenewed(t *testing.T) {
+	sv := newAuthTestServer(t, testToken)
+	// Valid query token but a stale (rotated-out) cookie: request passes,
+	// but the stale cookie must be left alone, not upgraded.
+	req := httptest.NewRequest("GET", "/?token="+url.QueryEscape(testToken), nil)
+	req.AddCookie(&http.Cookie{Name: sessionCookie, Value: "old-token"})
+	rec := httptest.NewRecorder()
+	authedGate(t, sv).ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("want 200, got %d", rec.Code)
+	}
+	if c := sessionCookieFromRec(t, rec); c != nil {
+		t.Fatal("stale cookie must not be renewed/upgraded by query auth")
+	}
+}
