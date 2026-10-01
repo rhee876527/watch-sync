@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 )
 
 const testToken = "test-token-123"
@@ -226,5 +227,119 @@ func TestShowLoginRendersFormWhenAnonymous(t *testing.T) {
 	}
 	if !strings.Contains(rec.Body.String(), `action="/login"`) {
 		t.Fatalf("want login form, got: %.120s", rec.Body.String())
+	}
+}
+
+// doLoginAs posts a token to sv.login as the given XFF client IP.
+func doLoginAs(t *testing.T, sv *Server, ip, token string) *httptest.ResponseRecorder {
+	t.Helper()
+	form := url.Values{"token": {token}}.Encode()
+	req := httptest.NewRequest("POST", "/login", strings.NewReader(form))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("X-Forwarded-For", ip)
+	rec := httptest.NewRecorder()
+	sv.login(rec, req)
+	return rec
+}
+
+func TestLoginRateLimitBansAfterFourFailures(t *testing.T) {
+	sv := newAuthTestServer(t, testToken)
+	ip := "10.9.9.1"
+	for i := 0; i < 3; i++ {
+		if rec := doLoginAs(t, sv, ip, "wrong"); rec.Code != http.StatusUnauthorized {
+			t.Fatalf("failure %d: want 401, got %d", i+1, rec.Code)
+		}
+	}
+	// 4th failure inside 60s trips the ban: 429, not the login form.
+	rec := doLoginAs(t, sv, ip, "wrong")
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("4th failure: want 429, got %d", rec.Code)
+	}
+	if ra := rec.Header().Get("Retry-After"); ra == "" {
+		t.Fatal("429 should carry a Retry-After hint")
+	}
+	// Banned IP stays banned — even the correct token is rejected.
+	if rec := doLoginAs(t, sv, ip, testToken); rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("banned + correct token: want 429, got %d", rec.Code)
+	}
+}
+
+func TestLoginFailuresArePerIP(t *testing.T) {
+	sv := newAuthTestServer(t, testToken)
+	for i := 0; i < 3; i++ {
+		doLoginAs(t, sv, "10.9.9.2", "wrong")
+	}
+	// A different IP is unaffected and can still log in.
+	rec := doLoginAs(t, sv, "10.9.9.3", testToken)
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("other IP login: want 303, got %d", rec.Code)
+	}
+}
+
+func TestLoginSuccessResetsFailures(t *testing.T) {
+	sv := newAuthTestServer(t, testToken)
+	ip := "10.9.9.4"
+	for i := 0; i < 3; i++ {
+		doLoginAs(t, sv, ip, "wrong")
+	}
+	if rec := doLoginAs(t, sv, ip, testToken); rec.Code != http.StatusSeeOther {
+		t.Fatalf("success: want 303, got %d", rec.Code)
+	}
+	// Counter reset: three more failures are 401s again, not a ban.
+	for i := 0; i < 3; i++ {
+		if rec := doLoginAs(t, sv, ip, "wrong"); rec.Code != http.StatusUnauthorized {
+			t.Fatalf("post-success failure %d: want 401, got %d", i+1, rec.Code)
+		}
+	}
+}
+
+func TestBannedIPBlockedAtGateEvenWithToken(t *testing.T) {
+	sv := newAuthTestServer(t, testToken)
+	ip := "10.9.9.5"
+	for i := 0; i < 4; i++ {
+		doLoginAs(t, sv, ip, "wrong")
+	}
+	req := httptest.NewRequest("GET", "/?token="+url.QueryEscape(testToken), nil)
+	req.Header.Set("X-Forwarded-For", ip)
+	rec := httptest.NewRecorder()
+	authedGate(t, sv).ServeHTTP(rec, req)
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("banned IP with correct token at gate: want 429, got %d", rec.Code)
+	}
+}
+
+func TestExpiredBanPasses(t *testing.T) {
+	sv := newAuthTestServer(t, testToken)
+	ip := "10.9.9.6"
+	sv.authMu.Lock()
+	sv.bans[ip] = time.Now().Add(-time.Second)
+	sv.authMu.Unlock()
+	if sv.loginBanned(ip) {
+		t.Fatal("expired ban should not block")
+	}
+	req := httptest.NewRequest("GET", "/", nil)
+	req.Header.Set("X-Forwarded-For", ip)
+	req.Header.Set("Accept", "text/html")
+	rec := httptest.NewRecorder()
+	// Still unauthenticated, so the login page — not a 429.
+	authedGate(t, sv).ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("want 401 login page, got %d", rec.Code)
+	}
+}
+
+func TestClientIPPrefersXFF(t *testing.T) {
+	req := httptest.NewRequest("GET", "/", nil)
+	req.Header.Set("X-Forwarded-For", " 1.2.3.4, 5.6.7.8")
+	if got := clientIP(req); got != "1.2.3.4" {
+		t.Fatalf("want leftmost XFF entry, got %q", got)
+	}
+}
+
+func TestClientIPFallsBackToRemoteAddr(t *testing.T) {
+	req := httptest.NewRequest("GET", "/", nil)
+	req.RemoteAddr = "9.8.7.6:1234"
+	if got := clientIP(req); got != "9.8.7.6" {
+		t.Fatalf("want RemoteAddr host, got %q", got)
 	}
 }

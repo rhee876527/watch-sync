@@ -9,6 +9,7 @@ import (
 	"io"
 	"io/fs"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -110,13 +111,21 @@ type Server struct {
 	// background prewarm runs at a time, and overlapping triggers are dropped.
 	prewarmMu  sync.Mutex
 	prewarming bool
+	// authMu guards the login brute-force state below: per-IP failure
+	// timestamps inside the current window, plus ban expiries.
+	authMu sync.Mutex
+	// failures holds recent wrong-token timestamps per client IP, pruned to
+	// loginFailWindow on every write. bans maps client IP → unban time.
+	failures map[string][]time.Time
+	bans     map[string]time.Time
 }
 
 func NewServer(st *Store, dev bool) *Server {
 	configureTMDB(st)
 	eng := &Engine{Store: st}
 	eng.Client = makeClientFunc(st, dev)
-	return &Server{store: st, eng: eng, tmpl: parseTemplates(), dev: dev}
+	return &Server{store: st, eng: eng, tmpl: parseTemplates(), dev: dev,
+		failures: map[string][]time.Time{}, bans: map[string]time.Time{}}
 }
 
 // configureTMDB opts the TMDB metadata fallback in/out from the settings-stored
@@ -275,6 +284,109 @@ const (
 	sessionTTL    = 24 * time.Hour
 )
 
+// Login brute-force guard: more than loginFailLimit wrong tokens from one IP
+// inside loginFailWindow bans that IP for loginBanTTL. The IP is keyed by the
+// X-Forwarded-For header (first entry) with RemoteAddr as fallback —
+// deliberately no trusted-proxy list (kept simple per operator request), so
+// deploy behind a proxy that sets/appends XFF rather than exposing the port.
+const (
+	loginFailLimit  = 3
+	loginFailWindow = 60 * time.Second
+	loginBanTTL     = 48 * time.Hour
+)
+
+// clientIP returns the caller's IP: the leftmost X-Forwarded-For entry when
+// present, otherwise the RemoteAddr host. XFF is trusted at face value.
+func clientIP(r *http.Request) string {
+	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+		if ip, _, _ := strings.Cut(xff, ","); ip != "" {
+			return strings.TrimSpace(ip)
+		}
+	}
+	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
+		return host
+	}
+	return r.RemoteAddr
+}
+
+// loginBanned reports whether ip is currently banned, purging expired bans
+// and pruning the failure window as a side effect.
+func (s *Server) loginBanned(ip string) bool {
+	s.authMu.Lock()
+	defer s.authMu.Unlock()
+	return s.loginBannedLocked(ip, time.Now())
+}
+
+func (s *Server) loginBannedLocked(ip string, now time.Time) bool {
+	if until, ok := s.bans[ip]; ok {
+		if now.Before(until) {
+			return true
+		}
+		delete(s.bans, ip)
+	}
+	if kept := s.recentFailuresLocked(ip, now); len(kept) == 0 {
+		delete(s.failures, ip)
+	} else {
+		s.failures[ip] = kept
+	}
+	return false
+}
+
+func (s *Server) recentFailuresLocked(ip string, now time.Time) []time.Time {
+	kept := s.failures[ip][:0]
+	for _, t := range s.failures[ip] {
+		if now.Sub(t) < loginFailWindow {
+			kept = append(kept, t)
+		}
+	}
+	return kept
+}
+
+// recordLoginFailure logs one wrong token for ip. It returns true when this
+// failure trips the ban (more than loginFailLimit inside loginFailWindow).
+func (s *Server) recordLoginFailure(ip string) bool {
+	now := time.Now()
+	s.authMu.Lock()
+	defer s.authMu.Unlock()
+	kept := append(s.recentFailuresLocked(ip, now), now)
+	if len(kept) > loginFailLimit {
+		s.bans[ip] = now.Add(loginBanTTL)
+		delete(s.failures, ip)
+		return true
+	}
+	s.failures[ip] = kept
+	return false
+}
+
+// clearLoginFailures drops the failure history for ip after a successful
+// login, so fat-fingered attempts don't linger toward a future ban.
+func (s *Server) clearLoginFailures(ip string) {
+	s.authMu.Lock()
+	defer s.authMu.Unlock()
+	delete(s.failures, ip)
+}
+
+// banExpiry returns the remaining ban time for ip (0 when not banned).
+func (s *Server) banExpiry(ip string) time.Duration {
+	s.authMu.Lock()
+	defer s.authMu.Unlock()
+	if until, ok := s.bans[ip]; ok {
+		if d := time.Until(until); d > 0 {
+			return d
+		}
+		delete(s.bans, ip)
+	}
+	return 0
+}
+
+func bannedResponse(w http.ResponseWriter, retryAfter time.Duration) {
+	w.Header().Set("Cache-Control", "no-store")
+	if retryAfter > 0 {
+		w.Header().Set("Retry-After", fmt.Sprintf("%d", int(retryAfter.Seconds())))
+	}
+	http.Error(w, "too many login attempts — try again later", http.StatusTooManyRequests)
+}
+
 func (s *Server) loadToken() {
 	if v, ok, _ := s.store.GetSetting("token"); ok {
 		_ = json.Unmarshal(v, &s.token)
@@ -308,6 +420,12 @@ func (s *Server) tokenAuth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if s.token == "" {
 			next.ServeHTTP(w, r)
+			return
+		}
+		// Banned IPs get no surface at all — not even the login form — so a
+		// brute-forcer can't keep probing partials/actions for oracle timing.
+		if ip := clientIP(r); s.loginBanned(ip) {
+			bannedResponse(w, s.banExpiry(ip))
 			return
 		}
 		if s.requestToken(r) != s.token {
@@ -365,9 +483,21 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		_ = r.ParseForm()
 		tok = r.Form.Get("token")
 	}
+	ip := clientIP(r)
+	if s.loginBanned(ip) {
+		bannedResponse(w, s.banExpiry(ip))
+		return
+	}
 	if tok != "" && tok == s.token {
+		s.clearLoginFailures(ip)
 		setSessionCookie(w, tok)
 		http.Redirect(w, r, "/", http.StatusSeeOther)
+		return
+	}
+	// Wrong (or empty) token counts toward the brute-force ban. The attempt
+	// that trips the ban answers 429 right away instead of the login form.
+	if s.recordLoginFailure(ip) {
+		bannedResponse(w, loginBanTTL)
 		return
 	}
 	s.renderLogin(w, http.StatusUnauthorized, "Wrong token — try again.")
