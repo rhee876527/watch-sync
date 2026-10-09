@@ -67,8 +67,8 @@ func TestDetailProviderPath(t *testing.T) {
 }
 
 func TestRebasePoster(t *testing.T) {
-	fresh := "http://jf.test/Items/aaa/Images/Primary?api_key=k&maxWidth=256"
-	stale := "http://jf.test/Items/dead/Images/Primary?api_key=k&maxWidth=256"
+	fresh := "http://jf.test/Items/aaa/Images/Primary?ApiKey=k&maxWidth=256"
+	stale := "http://jf.test/Items/dead/Images/Primary?ApiKey=k&maxWidth=256"
 	st, err := OpenStore(":memory:")
 	if err != nil {
 		t.Fatal(err)
@@ -161,7 +161,7 @@ func TestEnsurePoster(t *testing.T) {
 }
 
 func TestPersistJellyfinPosters(t *testing.T) {
-	live := "http://jf.test/Items/live/Images/Primary?api_key=k&maxWidth=256"
+	live := "http://jf.test/Items/live/Images/Primary?ApiKey=k&maxWidth=256"
 	db := filepath.Join(t.TempDir(), "test.db")
 	st, err := OpenStore(db)
 	if err != nil {
@@ -169,7 +169,7 @@ func TestPersistJellyfinPosters(t *testing.T) {
 	}
 	st.SetJellyfinPosters([]Item{
 		{ProviderID: "tt0903747", Type: Episode, Season: iptr(1), Episode: iptr(1), PosterURL: live},
-		{ProviderID: "tt0111161", Type: Movie, PosterURL: "http://jf.test/Items/dead/Images/Primary?api_key=k&maxWidth=256"},
+		{ProviderID: "tt0111161", Type: Movie, PosterURL: "http://jf.test/Items/dead/Images/Primary?ApiKey=k&maxWidth=256"},
 	})
 	// A later pull drops one item; the snapshot must obey that deletion.
 	st.SetJellyfinPosters([]Item{

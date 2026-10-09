@@ -153,6 +153,23 @@ func OpenStore(path string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("backfill posters: %w", err)
 	}
+	// Jellyfin 12 rejects the legacy lowercase ?api_key= query param with
+	// HTTP 401 (legacy auth disabled by default since 10.12). The client now
+	// emits ?ApiKey=, so rewrite stored poster URLs eagerly — otherwise
+	// cached rows and the persisted poster snapshot keep 401ing until the
+	// next successful pull overwrites them. Idempotent.
+	if _, err := db.Exec(`UPDATE library_items
+		SET poster_url = REPLACE(poster_url, '?api_key=', '?ApiKey=')
+		WHERE poster_url LIKE '%?api_key=%'`); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("migrate jellyfin posters: %w", err)
+	}
+	if _, err := db.Exec(`UPDATE jellyfin_posters
+		SET poster_url = REPLACE(poster_url, '?api_key=', '?ApiKey=')
+		WHERE poster_url LIKE '%?api_key=%'`); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("migrate jellyfin posters: %w", err)
+	}
 	st := &Store{db: db, jfPosters: map[string]string{}}
 	n, err := st.loadJellyfinPosters()
 	if err != nil {

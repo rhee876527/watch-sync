@@ -56,10 +56,10 @@ Jellyfin server.
 
 ### Notes
 
-- The key is sent to your server as the `X-Emby-Token` header. It is a full
+- The key is sent to your server as the `Authorization: MediaBrowser Token="…"` header. It is a full
   admin credential, so keep it out of shared configs and logs.
 - `user_id` is optional: if left blank, watch-sync resolves it automatically
-  with the API key (`/Users/Me`). Fill it in only if you want a specific user.
+  via the `/Users` list (single-user servers auto-resolve). Fill it in only if you want a specific user.
 - For remote servers, use `https://` — the same value you type into the
   Jellyfin apps.
 

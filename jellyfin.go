@@ -50,6 +50,14 @@ func (j *Jellyfin) Health(ctx context.Context) error {
 	return err
 }
 
+// jellyfinAuth sets the modern Jellyfin authorization header. Legacy
+// transports (X-Emby-Token / X-MediaBrowser-Token headers, lowercase
+// ?api_key=) are disabled by default since server 10.12 and rejected by
+// 12.x with HTTP 401, so every API call must use this.
+func (j *Jellyfin) setAuth(req *http.Request) {
+	req.Header.Set("Authorization", `MediaBrowser Token="`+j.APIKey+`"`)
+}
+
 func (j *Jellyfin) do(ctx context.Context, method, path string, out any) (*http.Response, error) {
 	if j.client == nil {
 		j.client = &http.Client{Timeout: 30 * time.Second}
@@ -61,7 +69,7 @@ func (j *Jellyfin) do(ctx context.Context, method, path string, out any) (*http.
 		if err != nil {
 			return nil, err
 		}
-		req.Header.Set("X-Emby-Token", j.APIKey)
+		j.setAuth(req)
 		return req, nil
 	})
 	if err != nil {
@@ -240,7 +248,7 @@ func (j *Jellyfin) entryToItem(ctx context.Context, e jfEntry) (Item, bool) {
 		ms := *e.RunTimeTicks / 10000
 		it.DurationMS = &ms
 	}
-	it.PosterURL = j.URL + "/Items/" + e.ID + "/Images/Primary?api_key=" + url.QueryEscape(j.APIKey) + "&maxWidth=256"
+	it.PosterURL = j.URL + "/Items/" + e.ID + "/Images/Primary?ApiKey=" + url.QueryEscape(j.APIKey) + "&maxWidth=256"
 
 	j.idx[key] = jfid
 	return it, true
@@ -345,7 +353,7 @@ func (j *Jellyfin) postJSON(ctx context.Context, path string, body []byte) error
 		if err != nil {
 			return nil, err
 		}
-		req.Header.Set("X-Emby-Token", j.APIKey)
+		j.setAuth(req)
 		req.Header.Set("Content-Type", "application/json")
 		return req, nil
 	})
