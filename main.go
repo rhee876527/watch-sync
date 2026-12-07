@@ -82,7 +82,9 @@ func newEngine(dbPath string, dev bool) (*Engine, *Store, error) {
 		}
 	}
 	eng := &Engine{Store: st}
-	eng.Client = makeClientFunc(st, dev)
+	eng.Services = func(s *Store) func(string) (Service, bool) {
+		return makeClientFunc(s, dev)
+	}
 	return eng, st, nil
 }
 
@@ -112,10 +114,15 @@ func runSimple(cmd, dbPath string, dev bool, traktZip string) {
 		fmt.Printf("%d items\n", len(rows))
 		return
 	case "sync", "dry-run":
-		res := eng.Run(ctx, cmd == "dry-run")
+		res := eng.RunNow(ctx, cmd == "dry-run")
 		eng.log(res)
-		fmt.Printf("done in %s: pulled=%d pushed=%d skipped=%d failed=%d\n",
-			res.Duration.Round(0), res.Pulled, res.Pushed, res.Skipped, res.Failed)
+		if res.DryRun {
+			fmt.Printf("done in %s: pulled=%d would-push=%d skipped=%d failed=%d\n",
+				res.Duration.Round(0), res.Pulled, len(res.PushedList), res.Skipped, res.Failed)
+		} else {
+			fmt.Printf("done in %s: pulled=%d pushed=%d skipped=%d failed=%d\n",
+				res.Duration.Round(0), res.Pulled, res.Pushed, res.Skipped, res.Failed)
+		}
 	case "import-trakt":
 		if traktZip == "" {
 			log.Fatalf("import-trakt needs -file <path>: the export ZIP from trakt.tv → Settings → Data → Export now")

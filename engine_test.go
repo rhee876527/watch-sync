@@ -30,6 +30,12 @@ func (a *absentSvc) WriteProgress(ctx context.Context, it Item) error {
 	return ErrNotInLibrary
 }
 
+func testClients(st *Store, fn func(string) (Service, bool)) *Engine {
+	return &Engine{Store: st, Services: func(*Store) func(string) (Service, bool) {
+		return fn
+	}}
+}
+
 func testEngine(t *testing.T) (*Engine, map[string]*fakeSvc) {
 	t.Helper()
 	st, err := OpenStore(":memory:")
@@ -54,19 +60,18 @@ func testEngine(t *testing.T) (*Engine, map[string]*fakeSvc) {
 			},
 		},
 	}
-	eng := &Engine{Store: st}
-	eng.Client = func(name string) (Service, bool) {
+	eng := testClients(st, func(name string) (Service, bool) {
 		if f, ok := fakes[name]; ok {
 			return f, true
 		}
 		return nil, false
-	}
+	})
 	return eng, fakes
 }
 
 func TestRunMergesProvenance(t *testing.T) {
 	eng, _ := testEngine(t)
-	res := eng.Run(context.Background(), true)
+	res := eng.Run(context.Background(), false)
 
 	if res.Pulled != 3 {
 		t.Fatalf("pulled=%d, want 3", res.Pulled)
@@ -91,6 +96,81 @@ func TestRunMergesProvenance(t *testing.T) {
 				t.Fatalf("series should be jellyfin-only, got %+v", r)
 			}
 		}
+	}
+}
+
+// A dry run previews the pull/push cycle against an isolated clone; it must
+// not write library rows or ledger baselines to the live store.
+func TestDryRunDoesNotChangeStore(t *testing.T) {
+	eng, _ := testEngine(t)
+	res := eng.Run(context.Background(), true)
+	if res.Pulled != 3 {
+		t.Fatalf("pulled=%d, want 3", res.Pulled)
+	}
+
+	rows, err := eng.Store.ListLibrary("", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 0 {
+		t.Fatalf("dry run wrote %d library rows, want 0", len(rows))
+	}
+	ledger, err := eng.Store.SyncedKeys("stremio")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ledger) != 0 {
+		t.Fatalf("dry run wrote %d ledger rows, want 0", len(ledger))
+	}
+}
+
+// writingSvc simulates a service whose Pull persists state through its Store
+// reference (like Stremio's per-series baseline), so a dry run must build its
+// clients against the clone, not just swap the engine's store.
+type writingSvc struct {
+	name  string
+	store *Store
+}
+
+func (s *writingSvc) Name() string                            { return s.name }
+func (s *writingSvc) Configured() bool                        { return true }
+func (s *writingSvc) MarkWatched(context.Context, Item) error { return nil }
+func (s *writingSvc) WriteProgress(context.Context, Item) error {
+	return nil
+}
+func (s *writingSvc) Pull(context.Context) ([]Item, error) {
+	if err := s.store.SetSetting("_pull_write", true); err != nil {
+		return nil, err
+	}
+	return nil, nil
+}
+
+func TestDryRunBuildsClientsForCloneStore(t *testing.T) {
+	st, err := OpenStore(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+
+	var builtFor *Store
+	eng := &Engine{Store: st, Services: func(s *Store) func(string) (Service, bool) {
+		builtFor = s
+		return func(name string) (Service, bool) {
+			if name == "stremio" {
+				return &writingSvc{name: name, store: s}, true
+			}
+			return nil, false
+		}
+	}}
+
+	eng.Run(context.Background(), true)
+	if builtFor == nil || builtFor == st {
+		t.Fatal("dry run built clients for the live store, not the clone")
+	}
+	if _, ok, err := st.GetSetting("_pull_write"); err != nil {
+		t.Fatal(err)
+	} else if ok {
+		t.Fatal("dry run let a client write to the live store")
 	}
 }
 
@@ -134,6 +214,46 @@ func TestRunPushesAfterChange(t *testing.T) {
 	}
 }
 
+// A dry run must preview the same would-push set as a real run while leaving
+// the live library on its old state.
+func TestDryRunPreviewsWouldPushWithoutWritingLibrary(t *testing.T) {
+	eng, fakes := testEngine(t)
+	eng.Run(context.Background(), false)
+
+	fakes["jellyfin"].items[0].Watched = true
+	fakes["jellyfin"].items[0].WatchedAt = mustT(t, "2026-01-02T00:00:00Z")
+	fakes["jellyfin"].items[0].LastPlayedAt = mustT(t, "2026-01-02T00:00:00Z")
+
+	dry := eng.Run(context.Background(), true)
+	if !dry.DryRun {
+		t.Fatal("DryRun flag not set")
+	}
+	if dry.Pushed != 0 {
+		t.Fatalf("dry pushed=%d, want 0", dry.Pushed)
+	}
+	if len(dry.PushedList) == 0 {
+		t.Fatal("dry run should preview at least one would-push")
+	}
+
+	rows, err := eng.Store.ListLibrary("", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range rows {
+		if r.ProviderID == "tt1234567" {
+			if !r.LastPlayedAt.Equal(mustT(t, "2026-01-01T12:00:00Z")) {
+				t.Fatalf("dry run wrote library played_at=%s", r.LastPlayedAt)
+			}
+			break
+		}
+	}
+
+	real := eng.Run(context.Background(), false)
+	if real.Pushed != len(dry.PushedList) {
+		t.Fatalf("real pushed=%d, dry would-push=%d", real.Pushed, len(dry.PushedList))
+	}
+}
+
 // TestRunTreatsNotInLibraryAsOptimisticSkip verifies that a push to a target
 // whose library lacks the item resolves to ErrNotInLibrary and is optimistically
 // skipped (resolution "absent"), never counted as a failure or retried. The
@@ -163,8 +283,7 @@ func TestRunTreatsNotInLibraryAsOptimisticSkip(t *testing.T) {
 			},
 		},
 	}
-	eng := &Engine{Store: st}
-	eng.Client = func(name string) (Service, bool) {
+	eng := testClients(st, func(name string) (Service, bool) {
 		switch name {
 		case "jellyfin":
 			return fakes["jellyfin"], true
@@ -172,7 +291,7 @@ func TestRunTreatsNotInLibraryAsOptimisticSkip(t *testing.T) {
 			return &absentSvc{fakeSvc{name: "stremio", items: fakes["stremio"].items}}, true
 		}
 		return nil, false
-	}
+	})
 
 	// First run records a baseline; then the movie moves later, which
 	// triggers a push the second run — optimistically skipped, not failed.
@@ -247,8 +366,7 @@ func TestRunMirrorsFreshUnwatchToOtherSource(t *testing.T) {
 	}
 	stremio := &fakeSvc{name: "stremio", items: []Item{movie(true)}}
 	jellyfin := &recSvc{fakeSvc: fakeSvc{name: "jellyfin", items: []Item{movie(true)}}}
-	eng := &Engine{Store: st}
-	eng.Client = func(name string) (Service, bool) {
+	eng := testClients(st, func(name string) (Service, bool) {
 		switch name {
 		case "stremio":
 			return stremio, true
@@ -256,7 +374,7 @@ func TestRunMirrorsFreshUnwatchToOtherSource(t *testing.T) {
 			return jellyfin, true
 		}
 		return nil, false
-	}
+	})
 
 	// Run 1: everything watched → baselines, nothing pushed.
 	if res := eng.Run(context.Background(), false); res.Pushed != 0 {
@@ -350,13 +468,12 @@ func TestEngine_PushSkipsWhenTargetAlreadyHasState(t *testing.T) {
 			},
 		},
 	}
-	eng := &Engine{Store: st}
-	eng.Client = func(name string) (Service, bool) {
+	eng := testClients(st, func(name string) (Service, bool) {
 		if f, ok := fakes[name]; ok {
 			return f, true
 		}
 		return nil, false
-	}
+	})
 
 	// First run: baseline recorded for both targets, nothing pushed.
 	if res := eng.Run(context.Background(), false); res.Pushed != 0 {
@@ -405,11 +522,11 @@ func TestEngine_PushSkipsWhenTargetAlreadyHasState(t *testing.T) {
 
 func TestRunKeepsWatchedRowsAfterSourceDeletion(t *testing.T) {
 	eng, fakes := testEngine(t)
-	eng.Run(context.Background(), true)
+	eng.Run(context.Background(), false)
 
 	// Jellyfin drops the movie from its library entirely.
 	fakes["jellyfin"].items = []Item{}
-	eng.Run(context.Background(), true)
+	eng.Run(context.Background(), false)
 
 	rows, err := eng.Store.ListLibrary("", "", "")
 	if err != nil {
@@ -443,16 +560,15 @@ func TestRunDoesNotPruneStremioUnwatchedRow(t *testing.T) {
 	stremio := &fakeSvc{name: "stremio", items: []Item{
 		{ProviderID: "tt1234567", Type: Movie, Title: "A Movie", Watched: false},
 	}}
-	eng := &Engine{Store: st}
-	eng.Client = func(name string) (Service, bool) {
+	eng := testClients(st, func(name string) (Service, bool) {
 		if name == "stremio" {
 			return stremio, true
 		}
 		return nil, false
-	}
+	})
 
-	eng.Run(context.Background(), true)
-	if res := eng.Run(context.Background(), true); res.Pulled != 1 {
+	eng.Run(context.Background(), false)
+	if res := eng.Run(context.Background(), false); res.Pulled != 1 {
 		t.Fatalf("pulled=%d, want 1", res.Pulled)
 	}
 

@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -183,6 +185,32 @@ func OpenStore(path string) (*Store, error) {
 }
 
 func (s *Store) Close() error { return s.db.Close() }
+
+// CloneForDryRun returns an isolated copy of the database for simulating a run
+// without touching live state. The run may still write baselines, guards, and
+// pulled library rows, but only inside the clone. The caller must call cleanup
+// when done with the clone.
+func (s *Store) CloneForDryRun() (*Store, func(), error) {
+	dir, err := os.MkdirTemp("", "watch-sync-dry-*")
+	if err != nil {
+		return nil, nil, err
+	}
+	cleanup := func() { _ = os.RemoveAll(dir) }
+	path := filepath.Join(dir, "dry.db")
+	if _, err := s.db.Exec(`VACUUM INTO ?`, path); err != nil {
+		cleanup()
+		return nil, nil, fmt.Errorf("clone: %w", err)
+	}
+	clone, err := OpenStore(path)
+	if err != nil {
+		cleanup()
+		return nil, nil, err
+	}
+	return clone, func() {
+		_ = clone.Close()
+		cleanup()
+	}, nil
+}
 
 // loadJellyfinPosters reads the persisted poster snapshot back at startup so
 // the render-time rebase is armed from the first render. jfPulled is derived

@@ -11,8 +11,20 @@ import (
 // Engine contains no service-specific logic (PRD §4): it pulls, merges,
 // reconciles, and pushes against the thin Service interface.
 type Engine struct {
-	Store  *Store
-	Client func(name string) (Service, bool)
+	Store *Store
+
+	// Services builds the service lookup bound to a specific Store. It is
+	// always called with the store the current run operates on, so a dry run
+	// automatically gets clients bound to its isolated clone. There is no
+	// separately bound live client list to leak through.
+	Services func(*Store) func(name string) (Service, bool)
+}
+
+func (e *Engine) Client(name string) (Service, bool) {
+	if e.Services == nil {
+		return nil, false
+	}
+	return e.Services(e.Store)(name)
 }
 
 // ErrNotInLibrary marks a push that "failed" only because the item is absent
@@ -38,6 +50,7 @@ const (
 type RunResult struct {
 	StartedAt  time.Time
 	Duration   time.Duration
+	DryRun     bool
 	Pulled     int
 	Merged     int
 	Pushed     int
@@ -52,8 +65,41 @@ type RunResult struct {
 // source previously recorded as watched to unwatched is a real signal that is
 // recorded and mirrored to the other subscribed sources — the app never
 // creates watch state, it only relays it.
+//
+// Run is the automatic path: rows carrying a LastError keep their exponential
+// retry backoff. Use RunNow for an explicit user-triggered sync.
 func (e *Engine) Run(ctx context.Context, dryRun bool) *RunResult {
-	res := &RunResult{StartedAt: time.Now()}
+	return e.run(ctx, dryRun, false)
+}
+
+// RunNow is the explicit user-triggered sync path ("Sync now", CLI sync). It
+// ignores the retry backoff for rows carrying a LastError so a manual sync
+// resolves stale failures immediately. Healthy unchanged rows are still
+// skipped, and a re-failure records the new error and restarts the backoff.
+func (e *Engine) RunNow(ctx context.Context, dryRun bool) *RunResult {
+	return e.run(ctx, dryRun, true)
+}
+
+func (e *Engine) run(ctx context.Context, dryRun, retryFailed bool) *RunResult {
+	if !dryRun {
+		return e.runBody(ctx, false, retryFailed)
+	}
+	// A dry run executes against an isolated clone so pulls, baselines, guards,
+	// and stale-error clearing are all previewed without touching live state.
+	clone, cleanup, err := e.Store.CloneForDryRun()
+	if err != nil {
+		res := &RunResult{StartedAt: time.Now(), DryRun: true}
+		res.Lines = append(res.Lines, fmt.Sprintf("✗ dry-run clone: %v", err))
+		res.Duration = time.Since(res.StartedAt)
+		return res
+	}
+	defer cleanup()
+	de := &Engine{Store: clone, Services: e.Services}
+	return de.runBody(ctx, true, retryFailed)
+}
+
+func (e *Engine) runBody(ctx context.Context, dryRun, retryFailed bool) *RunResult {
+	res := &RunResult{StartedAt: time.Now(), DryRun: dryRun}
 	defer func() { res.Duration = time.Since(res.StartedAt) }()
 
 	settings, _ := e.Store.AllSettings()
@@ -102,7 +148,7 @@ func (e *Engine) Run(ctx context.Context, dryRun bool) *RunResult {
 		if !ok || !push {
 			continue
 		}
-		e.pushTarget(ctx, c, "sync", dryRun, res, flips[oppositeSource(name)])
+		e.pushTargetMode(ctx, c, "sync", dryRun, res, flips[oppositeSource(name)], retryFailed)
 	}
 	return res
 }
@@ -119,11 +165,19 @@ func oppositeSource(name string) string {
 	return ""
 }
 
-// pushTarget runs sync-push (or the manual push kinds) to one target.
+// pushTarget runs sync-push (or the manual push kinds) to one target using the
+// automatic retry policy. Manual push kinds already bypass the sync skip logic;
+// see pushTargetMode for the explicit-sync retry flag.
+func (e *Engine) pushTarget(ctx context.Context, target Service, kind string, dryRun bool, res *RunResult, unwatchKeys map[string]bool) {
+	e.pushTargetMode(ctx, target, kind, dryRun, res, unwatchKeys, false)
+}
+
+// pushTargetMode runs sync-push (or the manual push kinds) to one target.
 // kind: sync | force_monotonic | mirror. unwatchKeys is the set of item keys
 // (from the opposite source's fresh pull) that flipped watched→unwatched this
-// run and must be mirrored to this target.
-func (e *Engine) pushTarget(ctx context.Context, target Service, kind string, dryRun bool, res *RunResult, unwatchKeys map[string]bool) {
+// run and must be mirrored to this target. retryFailed forces rows carrying a
+// LastError to be re-attempted even while their backoff is active.
+func (e *Engine) pushTargetMode(ctx context.Context, target Service, kind string, dryRun bool, res *RunResult, unwatchKeys map[string]bool, retryFailed bool) {
 	name := target.Name()
 	ledger, err := e.Store.SyncedKeys(name)
 	if err != nil {
@@ -195,12 +249,24 @@ func (e *Engine) pushTarget(ctx context.Context, target Service, kind string, dr
 				res.Lines = append(res.Lines, fmt.Sprintf("⤳ %s %s: unchanged", name, it.Title))
 				continue
 			}
+			// A row whose last push failed but whose target already reports the
+			// desired watched state needs no write: clear the stale error now,
+			// even if the retry backoff has not expired. This is safe because
+			// the guard would otherwise record the same target resolution.
+			if prev.LastError != "" && targetWatched(row, name) && !wantsPositionWrite(it) {
+				res.Skipped++
+				_ = e.Store.UpsertSynced(guardRow(key, name, it, prev))
+				res.Lines = append(res.Lines, fmt.Sprintf("⤳ %s %s: unchanged (stale error cleared)", name, it.Title))
+				continue
+			}
 			// Forward-only (no stack change): if nothing changed since the
 			// baseline fingerprint → skip (fix-watch-date-loop.md §4). The one
-			// exception is a row carrying a push error whose backoff has
-			// expired: re-arm it so a transient failure is re-attempted and a
-			// success clears it (or a fresh failure refreshes it).
-			if known && !changed(cur, prev) && !retryDue(prev) {
+			// exception is a row carrying a push error: the automatic path
+			// re-arms it once the backoff expires, while an explicit sync
+			// (retryFailed) re-attempts it immediately so a success clears it
+			// (or a fresh failure refreshes it).
+			retry := retryDue(prev) || (retryFailed && prev.LastError != "")
+			if known && !changed(cur, prev) && !retry {
 				res.Skipped++
 				res.Lines = append(res.Lines, fmt.Sprintf("⤳ %s %s: unchanged", name, it.Title))
 				continue
@@ -337,10 +403,11 @@ func guardRow(key, target string, it Item, prev SyncedRow) SyncedRow {
 
 // guardNeeded reports whether the skip path should re-record the ledger row.
 // A skip only needs a write when the fingerprint moved since the last baseline
-// (or no baseline exists yet) or the previous resolution wasn't already
-// "target" — a pure no-op re-stamp would only burn an UPDATE per row per run.
+// (or no baseline exists yet), the previous resolution wasn't already
+// "target", or the row still carries a stale error that must be cleared — a
+// pure no-op re-stamp would only burn an UPDATE per row per run.
 func guardNeeded(prev, cur SyncedRow, known bool) bool {
-	return !known || changed(cur, prev) || prev.LastResolution != "target"
+	return prev.LastError != "" || !known || changed(cur, prev) || prev.LastResolution != "target"
 }
 
 // writeUnwatch mirrors a fresh-data unwatch: it clears the watched flag on the

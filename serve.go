@@ -123,7 +123,9 @@ type Server struct {
 func NewServer(st *Store, dev bool) *Server {
 	configureTMDB(st)
 	eng := &Engine{Store: st}
-	eng.Client = makeClientFunc(st, dev)
+	eng.Services = func(s *Store) func(string) (Service, bool) {
+		return makeClientFunc(s, dev)
+	}
 	return &Server{store: st, eng: eng, tmpl: parseTemplates(), dev: dev,
 		failures: map[string][]time.Time{}, bans: map[string]time.Time{}}
 }
@@ -847,18 +849,19 @@ func readInterval(st *Store) (int, error) {
 	return n, nil
 }
 
-func (s *Server) partialItems(w http.ResponseWriter, r *http.Request) {
-	var sig struct {
-		Status string `json:"status"`
-		Type   string `json:"type"`
-		Query  string `json:"query"`
-		Page   int    `json:"page"`
-	}
-	_ = datastar.ReadSignals(r, &sig)
+type itemsSignals struct {
+	Status string `json:"status"`
+	Type   string `json:"type"`
+	Query  string `json:"query"`
+	Page   int    `json:"page"`
+}
+
+// itemsFragments renders the items table and pager for the given view signals.
+// It is shared by the items partial and the post-sync repaint.
+func (s *Server) itemsFragments(sig itemsSignals) (string, string, error) {
 	rows, err := s.store.ListLibrary(sig.Status, sig.Type, sig.Query)
 	if err != nil {
-		http.Error(w, err.Error(), 500)
-		return
+		return "", "", err
 	}
 	// Point dead Jellyfin posters at fresh artwork and guarantee artwork for
 	// rows with no stored poster before forming display rows.
@@ -947,11 +950,20 @@ func (s *Server) partialItems(w http.ResponseWriter, r *http.Request) {
 	frag, err := s.render("items", itemsData{Rows: pageRows, Status: sig.Status, Type: sig.Type, Query: sig.Query,
 		Page: page, TotalPages: totalPages, Total: total, Start: start, End: end, Prev: prev, Next: next})
 	if err != nil {
-		http.Error(w, err.Error(), 500)
-		return
+		return "", "", err
 	}
 	pagerFrag, err := s.render("itemsPager", itemsData{Rows: pageRows, Status: sig.Status, Type: sig.Type, Query: sig.Query,
 		Page: page, TotalPages: totalPages, Total: total, Start: start, End: end, Prev: prev, Next: next})
+	if err != nil {
+		return "", "", err
+	}
+	return frag, pagerFrag, nil
+}
+
+func (s *Server) partialItems(w http.ResponseWriter, r *http.Request) {
+	var sig itemsSignals
+	_ = datastar.ReadSignals(r, &sig)
+	frag, pagerFrag, err := s.itemsFragments(sig)
 	if err != nil {
 		http.Error(w, err.Error(), 500)
 		return
@@ -967,8 +979,10 @@ func (s *Server) partialItems(w http.ResponseWriter, r *http.Request) {
 // into one representative row; the metadata requests stay per provider id, so
 // the shared series cache entry is used unchanged.
 func (s *Server) detailDataFor(r *http.Request) (detailData, bool, error) {
-	key := r.URL.Query().Get("key")
-	provider := r.URL.Query().Get("provider")
+	return s.detailDataForParams(r.URL.Query().Get("key"), r.URL.Query().Get("provider"))
+}
+
+func (s *Server) detailDataForParams(key, provider string) (detailData, bool, error) {
 	d := detailData{Key: key}
 	if provider != "" {
 		rows, err := s.store.LibraryRowsByProvider(provider)
@@ -1070,33 +1084,45 @@ func (s *Server) partialDetail(w http.ResponseWriter, r *http.Request) {
 	_ = sse.PatchSignals(mustJSON(map[string]any{"detailLoading": false}))
 }
 
+// detailLiveFragments renders the volatile detail regions — IMDb rating
+// (24h cache) and sync state (never cached) — for the item or collapsed
+// provider group. It is shared by partialLive and the post-sync repaint.
+func (s *Server) detailLiveFragments(ctx context.Context, key, provider string) (string, string, bool, error) {
+	data, found, err := s.detailDataForParams(key, provider)
+	if err != nil {
+		return "", "", false, err
+	}
+	if !found {
+		return "", "", false, nil
+	}
+	meta, err := cachedMeta(ctx, s.store, data.Row.Item)
+	sanitizeMeta(&meta)
+	data.Meta = meta
+	data.HasMeta = err == nil && meta.Name != ""
+	ratingFrag, err := s.render("detailRating", data)
+	if err != nil {
+		return "", "", true, err
+	}
+	syncFrag, err := s.render("detailSync", data)
+	if err != nil {
+		return "", "", true, err
+	}
+	return ratingFrag, syncFrag, true, nil
+}
+
 // partialLive increments the already-rendered detail card: only the volatile
-// regions — IMDb rating (24h cache) and sync state (never cached) — are
-// re-patched. The static card markup is left untouched.
+// regions are re-patched. The static card markup is left untouched.
 func (s *Server) partialLive(w http.ResponseWriter, r *http.Request) {
-	data, found, err := s.detailDataFor(r)
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	ratingFrag, syncFrag, found, err := s.detailLiveFragments(ctx,
+		r.URL.Query().Get("key"), r.URL.Query().Get("provider"))
 	if err != nil {
 		http.Error(w, err.Error(), 500)
 		return
 	}
 	if !found {
 		http.Error(w, "item not found", 404)
-		return
-	}
-	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
-	defer cancel()
-	meta, err := cachedMeta(ctx, s.store, data.Row.Item)
-	sanitizeMeta(&meta)
-	data.Meta = meta
-	data.HasMeta = err == nil && meta.Name != ""
-	ratingFrag, terr := s.render("detailRating", data)
-	if terr != nil {
-		http.Error(w, terr.Error(), 500)
-		return
-	}
-	syncFrag, terr := s.render("detailSync", data)
-	if terr != nil {
-		http.Error(w, terr.Error(), 500)
 		return
 	}
 	sse := datastar.NewSSE(w, r)
@@ -1205,18 +1231,62 @@ func (s *Server) togglePush(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) streamRun(w http.ResponseWriter, r *http.Request, dry bool) {
+	var sig struct {
+		Status       string `json:"status"`
+		Type         string `json:"type"`
+		Query        string `json:"query"`
+		Page         int    `json:"page"`
+		Detail       bool   `json:"detail"`
+		DetailLoaded string `json:"detailLoaded"`
+	}
+	_ = datastar.ReadSignals(r, &sig)
+
 	sse := datastar.NewSSE(w, r)
 	_ = sse.PatchSignals(mustJSON(map[string]any{"syncBusy": true}))
 	s.runMu.Lock()
-	res := s.eng.Run(r.Context(), dry)
+	res := s.eng.RunNow(r.Context(), dry)
 	s.runMu.Unlock()
-	_ = s.persistRun(res)
-	// Hydrate metadata for any rows the pull added/updated.
-	s.prewarmLibrary()
+	if !dry {
+		_ = s.persistRun(res)
+		// Hydrate metadata for any rows the pull added/updated.
+		s.prewarmLibrary()
+	}
 	if frag, err := s.actionsFrag(res); err == nil {
 		_ = sse.PatchElements(frag, datastar.WithModeInner(), datastar.WithSelector("#actions"))
 	}
 	_ = sse.PatchElements(s.dashboardFrag(), datastar.WithModeInner(), datastar.WithSelector("#dashboard"))
+	if !dry {
+		if frag, pagerFrag, err := s.itemsFragments(itemsSignals{
+			Status: sig.Status, Type: sig.Type, Query: sig.Query, Page: sig.Page,
+		}); err == nil {
+			_ = sse.PatchElements(frag, datastar.WithModeInner(), datastar.WithSelector("#items-body"))
+			_ = sse.PatchElements(pagerFrag, datastar.WithModeInner(), datastar.WithSelector("#items-pager"))
+		} else {
+			log.Printf("post-sync items: %v", err)
+		}
+		// Repaint the open detail's volatile regions so a cleared (or
+		// refreshed) sync error is visible without closing and reopening the
+		// modal. Dry runs skip this: nothing changed, and the render path can
+		// warm caches.
+		if sig.Detail && sig.DetailLoaded != "" {
+			key, provider := sig.DetailLoaded, ""
+			if strings.HasPrefix(key, "g:") {
+				provider, key = strings.TrimPrefix(key, "g:"), ""
+			}
+			ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+			ratingFrag, syncFrag, found, err := s.detailLiveFragments(ctx, key, provider)
+			cancel()
+			switch {
+			case err != nil:
+				log.Printf("post-sync detail: %v", err)
+			case !found:
+				// Leave the modal untouched: the item may be transiently absent.
+			default:
+				_ = sse.PatchElements(ratingFrag, datastar.WithModeOuter(), datastar.WithSelector("#detail-rating"))
+				_ = sse.PatchElements(syncFrag, datastar.WithModeOuter(), datastar.WithSelector("#detail-sync"))
+			}
+		}
+	}
 	_ = sse.PatchSignals(mustJSON(map[string]any{"syncBusy": false, "toast": toastMsg(dry, res)}))
 }
 

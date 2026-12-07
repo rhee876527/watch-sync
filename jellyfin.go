@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -105,6 +106,18 @@ func (j *Jellyfin) resolveUser(ctx context.Context) error {
 	}
 	j.UserID = users[0].ID
 	return nil
+}
+
+// postUserData writes user data for one item. Jellyfin resolves the acting
+// user from the token, and a dashboard API key has no user, so the user must
+// be named explicitly or the server rejects the request with HTTP 400.
+func (j *Jellyfin) postUserData(ctx context.Context, id string, body []byte) error {
+	if err := j.resolveUser(ctx); err != nil {
+		return err
+	}
+	q := url.Values{}
+	q.Set("userId", j.UserID)
+	return j.postJSON(ctx, "/UserItems/"+id+"/UserData?"+q.Encode(), body)
 }
 
 // load builds the imdb→item index, the session guard, and returns all items.
@@ -305,7 +318,7 @@ func (j *Jellyfin) MarkWatched(ctx context.Context, it Item) error {
 		}
 		body := map[string]any{"Played": false, "PlaybackPositionTicks": 0}
 		raw, _ := json.Marshal(body)
-		return j.postJSON(ctx, "/UserItems/"+id+"/UserData", raw)
+		return j.postUserData(ctx, id, raw)
 	}
 	// Idempotency: never re-stamp an item Jellyfin already reports as
 	// played. Marking it again re-stamps LastPlayedDate to the write time on
@@ -318,7 +331,7 @@ func (j *Jellyfin) MarkWatched(ctx context.Context, it Item) error {
 		body["LastPlayedDate"] = it.LastPlayedAt.UTC().Format(time.RFC3339)
 	}
 	raw, _ := json.Marshal(body)
-	return j.postJSON(ctx, "/UserItems/"+id+"/UserData", raw)
+	return j.postUserData(ctx, id, raw)
 }
 
 func (j *Jellyfin) WriteProgress(ctx context.Context, it Item) error {
@@ -341,7 +354,7 @@ func (j *Jellyfin) WriteProgress(ctx context.Context, it Item) error {
 		body["LastPlayedDate"] = it.LastPlayedAt.UTC().Format(time.RFC3339)
 	}
 	raw, _ := json.Marshal(body)
-	return j.postJSON(ctx, "/UserItems/"+id+"/UserData", raw)
+	return j.postUserData(ctx, id, raw)
 }
 
 func (j *Jellyfin) postJSON(ctx context.Context, path string, body []byte) error {
@@ -362,7 +375,17 @@ func (j *Jellyfin) postJSON(ctx context.Context, path string, body []byte) error
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 300 {
-		return fmt.Errorf("jellyfin POST %s: HTTP %d", path, resp.StatusCode)
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		detail := strings.TrimSpace(string(raw))
+		contentType := resp.Header.Get("Content-Type")
+		switch {
+		case detail != "" && contentType != "":
+			return fmt.Errorf("jellyfin POST %s: HTTP %d [%s]: %s", path, resp.StatusCode, contentType, detail)
+		case detail != "":
+			return fmt.Errorf("jellyfin POST %s: HTTP %d: %s", path, resp.StatusCode, detail)
+		default:
+			return fmt.Errorf("jellyfin POST %s: HTTP %d", path, resp.StatusCode)
+		}
 	}
 	return nil
 }

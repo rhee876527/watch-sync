@@ -306,7 +306,7 @@ const fragTemplates = `
   {{range .Lines}}
   <div class="line {{lineClass .}}">{{.}}</div>
   {{end}}
-  <div class="line okc">✓ pulled={{.Pulled}} pushed={{.Pushed}} skipped={{.Skipped}} failed={{.Failed}} in {{.Duration}}</div>
+  <div class="line okc">✓ pulled={{.Pulled}} {{if .DryRun}}would-push={{len .PushedList}}{{else}}pushed={{.Pushed}}{{end}} skipped={{.Skipped}} failed={{.Failed}} in {{.Duration}}</div>
   </div>
 </div>
 {{end}}
