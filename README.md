@@ -5,6 +5,31 @@ Pulls your library/watch state from each configured source, merges it into a
 single library view, and pushes watched status between services. Trakt is used
 as a read-only one-shot history import source.
 
+# Why does this exist?
+
+Well `Trakt` began limiting their developer `API` access to free users (non-VIP).
+
+It started with locking API keys to a [single application](https://web.archive.org/web/20260722041853/https://forums.trakt.tv/t/you-have-used-all-your-community-app-connections/117676/2).
+
+Then the hostility graduated to [no API access](https://github.com/trakt/trakt-api/discussions/898) to non-VIP users.
+
+Trakt shut down the door to `free` users. After holding my `watch history` for so `many years`, it was time to pony up for a VIP subscription and `encourage` this behavior or hit the `export button`, get a `zip` of `all my data` and `cobble up` something to keep the show running.
+
+Option 2 sounded tempting now that the age of `AI-assisted development` is upon us. I could create a `personal software` of my choosing.
+
+How `hard` could it be to `self-host` my `scrobbled watch history` for `movies and tv shows` from `Stremio and Jellyfin?` ... the two platforms I mainly use for watching my `ISO` media.
+
+This project exists because I accepted the `above challenge`.
+
+Also because I was `curious` to learn what [Datastar](https://github.com/starfederation/datastar) could do for this `web app`.
+
+App has a feature to do a `one-time import` of `Trakt exported data` and will `continuously` `scrobble/sync watch history` from `Jellyfin and/or Stremio` so now all my `watch history` also lives in a `sqlite` database I control. If `Trakt, Stremio or even "Jellyfin"(in quotes) disappears`, I still have all my `watch history` backed up somewhere.
+
+Anyway enough yapping....
+
+App `works` and I have the scars to prove it (got `some` of my Stremio data `corrupted` while `testing app/integration`, luckily it was not `critical` metadata and `restoring` it was not difficult).
+
+
 ```
 Usage:
   watch-sync sync          pull all sources, run enabled auto-push (forward-only)
