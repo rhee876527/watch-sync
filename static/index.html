@@ -11,7 +11,7 @@
 <script type="module" src="/datastar.js"></script>
 </head>
 <body
-  data-signals='{"tab":"dashboard","status":"","type":"","query":"","page":1,"syncBusy":false,"pushBusy":false,"traktBusy":false,"settingsBusy":false,"showMirror":false,"confirmed":"","detail":false,"detailLoaded":"","detailLoading":false,"open":{},"toast":"","target":""}'
+  data-signals='{"tab":"dashboard","status":"","type":"","query":"","page":1,"syncBusy":false,"pushBusy":false,"traktBusy":false,"settingsBusy":false,"showMirror":false,"showActionResult":false,"confirmed":"","detail":false,"detailLoaded":"","detailLoading":false,"open":{},"toast":"","target":""}'
   data-init="@get('/partials/dashboard'); @get('/partials/items'); @get('/partials/actions'); @get('/partials/settings'); @get('/partials/logs')"
 >
 <header>
@@ -61,7 +61,8 @@
     <p class="hint">Tip: click any row for rich metadata.</p>
   </section>
   <section id="actions" data-show="$tab === 'actions'">
-    <div class="card"><p class="hint">Loading…</p></div>
+    <div id="actions-controls"><div class="card"><p class="hint">Loading…</p></div></div>
+    <div id="actions-result" data-show="$showActionResult"></div>
   </section>
   <section id="settings" data-show="$tab === 'settings'">
     <div class="card"><p class="hint">Loading…</p></div>

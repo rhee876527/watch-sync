@@ -185,10 +185,10 @@ const fragTemplates = `
   <p class="hint">When on, every sync — manual or auto — will automatically write this service's changes back to it. Off means syncs only read from this service.</p>
   <div class="row">
     {{if .JFConfigured}}
-    <button data-on:click__viewtransition="$target = 'jellyfin'; @post('/actions/toggle-push')" data-indicator:pushBusy>Push to Jellyfin: {{if .JFPush}}on{{else}}off{{end}}</button>
+    <button data-on:click="$target = 'jellyfin'; @post('/actions/toggle-push')" data-indicator:pushBusy>Push to Jellyfin: {{if .JFPush}}on{{else}}off{{end}}</button>
     {{end}}
     {{if .STConfigured}}
-    <button data-on:click__viewtransition="$target = 'stremio'; @post('/actions/toggle-push')" data-indicator:pushBusy>Push to Stremio: {{if .STPush}}on{{else}}off{{end}}</button>
+    <button data-on:click="$target = 'stremio'; @post('/actions/toggle-push')" data-indicator:pushBusy>Push to Stremio: {{if .STPush}}on{{else}}off{{end}}</button>
     {{end}}
     {{if not .AnyService}}<p class="hint">No services configured to push to.</p>{{end}}
   </div>
@@ -233,7 +233,7 @@ const fragTemplates = `
 {{end}}
 
 {{define "settings"}}
-<form data-signals='{{.SigJSON}}' data-on:submit__prevent="@post('/settings/save')">
+<form data-on:submit__prevent="@post('/settings/save')">
   <div class="card">
     <h2>Jellyfin</h2>
     <label class="field"><span>URL</span><input type="url" data-bind="jellyfin.url" placeholder="http://localhost:8096"></label>
@@ -283,10 +283,12 @@ const fragTemplates = `
   <div class="row">
     <button class="primary" type="submit" data-indicator:settingsBusy>Save settings</button>
     <span id="settings-spinner" class="spinner" data-show="$settingsBusy"></span>
-    {{if .Msg}}<span class="badge {{if .OK}}ok{{else}}err{{end}}">{{.Msg}}</span>{{end}}
+    <span id="settings-status">{{template "settingsStatus" .}}</span>
   </div>
 </form>
 {{end}}
+
+{{define "settingsStatus"}}{{if .Msg}}<span class="badge {{if .OK}}ok{{else}}err{{end}}">{{.Msg}}</span>{{end}}{{end}}
 
 {{define "logs"}}
 <div class="card">
@@ -299,15 +301,26 @@ const fragTemplates = `
 </div>
 {{end}}
 
-{{define "actionsLog"}}
+{{define "actionResult"}}
 <div class="card">
-  <h2>Run result</h2>
-  <div class="log-lines">
+  <div class="row" style="justify-content:space-between;align-items:center">
+    <h2 style="margin:0">{{.Title}}</h2>
+    <button data-on:click="$showActionResult = false" aria-label="Close result">Close</button>
+  </div>
+  {{if .Warning}}<div class="warn-box" style="margin-top:.6rem">{{.Warning}}</div>{{end}}
+  {{if or .Lines .Run}}
+  <div class="log-lines" style="margin-top:.6rem">
+  {{range .Lines}}
+  <div class="line {{lineClass .}}">{{.}}</div>
+  {{end}}
+  {{with .Run}}
   {{range .Lines}}
   <div class="line {{lineClass .}}">{{.}}</div>
   {{end}}
   <div class="line okc">✓ pulled={{.Pulled}} {{if .DryRun}}would-push={{len .PushedList}}{{else}}pushed={{.Pushed}}{{end}} skipped={{.Skipped}} failed={{.Failed}} in {{.Duration}}</div>
+  {{end}}
   </div>
+  {{end}}
 </div>
 {{end}}
 `

@@ -1166,31 +1166,20 @@ func (s *Server) actionsData() actionsData {
 	return d
 }
 
-// actionsFrag renders the actions controls plus, when a result is supplied,
-// the run's log card appended below. Re-rendering the controls alongside the
-// result (rather than overwriting them) keeps the buttons usable after a run.
-func (s *Server) actionsFrag(res *RunResult) (string, error) {
-	frag, err := s.render("actions", s.actionsData())
-	if err != nil {
-		return "", err
-	}
-	if res == nil {
-		return frag, nil
-	}
-	logFrag, err := s.render("actionsLog", res)
-	if err != nil {
-		return "", err
-	}
-	return frag + logFrag, nil
+type actionResultData struct {
+	Title   string
+	Lines   []string
+	Run     *RunResult
+	Warning string
 }
 
 func (s *Server) partialActions(w http.ResponseWriter, r *http.Request) {
-	frag, err := s.actionsFrag(nil)
+	frag, err := s.render("actions", s.actionsData())
 	if err != nil {
 		http.Error(w, err.Error(), 500)
 		return
 	}
-	s.patch(w, r, "actions", frag)
+	s.patch(w, r, "actions-controls", frag)
 }
 
 func (s *Server) runSync(w http.ResponseWriter, r *http.Request) {
@@ -1201,8 +1190,8 @@ func (s *Server) runDryRun(w http.ResponseWriter, r *http.Request) {
 }
 
 // togglePush flips the auto-push setting (jellyfin.push / stremio.push) for a
-// target service, then re-renders the actions view so the card reflects the
-// new state.
+// target service, then patches the controls, dashboard, and the single
+// settings signal so every view reflects the same stored value.
 func (s *Server) togglePush(w http.ResponseWriter, r *http.Request) {
 	var sig struct {
 		Target string `json:"target"`
@@ -1217,17 +1206,20 @@ func (s *Server) togglePush(w http.ResponseWriter, r *http.Request) {
 	if v, ok, _ := s.store.GetSetting(key); ok {
 		_ = json.Unmarshal(v, &cur)
 	}
-	if err := s.store.SetSetting(key, !cur); err != nil {
+	next := !cur
+	if err := s.store.SetSetting(key, next); err != nil {
+		http.Error(w, err.Error(), 500)
+		return
+	}
+	actionsFrag, err := s.render("actions", s.actionsData())
+	if err != nil {
 		http.Error(w, err.Error(), 500)
 		return
 	}
 	sse := datastar.NewSSE(w, r)
-	if frag, err := s.actionsFrag(nil); err == nil {
-		_ = sse.PatchElements(frag, datastar.WithModeInner(), datastar.WithSelector("#actions"))
-		_ = sse.PatchElements(s.dashboardFrag(), datastar.WithModeInner(), datastar.WithSelector("#dashboard"))
-	} else {
-		http.Error(w, err.Error(), 500)
-	}
+	_ = sse.PatchElements(actionsFrag, datastar.WithModeInner(), datastar.WithSelector("#actions-controls"))
+	_ = sse.PatchElements(s.dashboardFrag(), datastar.WithModeInner(), datastar.WithSelector("#dashboard"))
+	_ = sse.PatchSignals(mustJSON(map[string]any{sig.Target: map[string]any{"push": next}}))
 }
 
 func (s *Server) streamRun(w http.ResponseWriter, r *http.Request, dry bool) {
@@ -1251,8 +1243,12 @@ func (s *Server) streamRun(w http.ResponseWriter, r *http.Request, dry bool) {
 		// Hydrate metadata for any rows the pull added/updated.
 		s.prewarmLibrary()
 	}
-	if frag, err := s.actionsFrag(res); err == nil {
-		_ = sse.PatchElements(frag, datastar.WithModeInner(), datastar.WithSelector("#actions"))
+	showResult := false
+	if frag, err := s.render("actionResult", actionResultData{Title: "Run result", Run: res}); err == nil {
+		_ = sse.PatchElements(frag, datastar.WithModeInner(), datastar.WithSelector("#actions-result"))
+		showResult = true
+	} else {
+		log.Printf("post-sync result: %v", err)
 	}
 	_ = sse.PatchElements(s.dashboardFrag(), datastar.WithModeInner(), datastar.WithSelector("#dashboard"))
 	if !dry {
@@ -1263,6 +1259,11 @@ func (s *Server) streamRun(w http.ResponseWriter, r *http.Request, dry bool) {
 			_ = sse.PatchElements(pagerFrag, datastar.WithModeInner(), datastar.WithSelector("#items-pager"))
 		} else {
 			log.Printf("post-sync items: %v", err)
+		}
+		if frag, err := s.logsFrag(); err == nil {
+			_ = sse.PatchElements(frag, datastar.WithModeInner(), datastar.WithSelector("#logs"))
+		} else {
+			log.Printf("post-sync logs: %v", err)
 		}
 		// Repaint the open detail's volatile regions so a cleared (or
 		// refreshed) sync error is visible without closing and reopening the
@@ -1287,7 +1288,9 @@ func (s *Server) streamRun(w http.ResponseWriter, r *http.Request, dry bool) {
 			}
 		}
 	}
-	_ = sse.PatchSignals(mustJSON(map[string]any{"syncBusy": false, "toast": toastMsg(dry, res)}))
+	_ = sse.PatchSignals(mustJSON(map[string]any{
+		"syncBusy": false, "showActionResult": showResult, "toast": toastMsg(dry, res),
+	}))
 }
 
 func toastMsg(dry bool, res *RunResult) string {
@@ -1346,10 +1349,17 @@ func (s *Server) runPush(w http.ResponseWriter, r *http.Request) {
 	kind := "force_monotonic"
 	if sig.Mode == "mirror" {
 		if sig.Confirmed != "OVERWRITE" {
-			if frag, err := s.actionsFrag(nil); err == nil {
-				frag += `<div class="warn-box">Mirror requires typing OVERWRITE to confirm.</div>`
-				s.patch(w, r, "actions", frag)
+			frag, err := s.render("actionResult", actionResultData{
+				Title:   "Manual push",
+				Warning: "Mirror requires typing OVERWRITE to confirm.",
+			})
+			if err != nil {
+				http.Error(w, err.Error(), 500)
+				return
 			}
+			sse := datastar.NewSSE(w, r)
+			_ = sse.PatchElements(frag, datastar.WithModeInner(), datastar.WithSelector("#actions-result"))
+			_ = sse.PatchSignals(mustJSON(map[string]any{"showActionResult": true}))
 			return
 		}
 		kind = "mirror"
@@ -1361,11 +1371,22 @@ func (s *Server) runPush(w http.ResponseWriter, r *http.Request) {
 	s.eng.pushTarget(r.Context(), tgt, kind, false, res, nil)
 	s.runMu.Unlock()
 	_ = s.persistRun(res)
-	if frag, err := s.actionsFrag(res); err == nil {
-		_ = sse.PatchElements(frag, datastar.WithModeInner(), datastar.WithSelector("#actions"))
+	showResult := false
+	if frag, err := s.render("actionResult", actionResultData{Title: "Run result", Run: res}); err == nil {
+		_ = sse.PatchElements(frag, datastar.WithModeInner(), datastar.WithSelector("#actions-result"))
+		showResult = true
+	} else {
+		log.Printf("post-push result: %v", err)
 	}
 	_ = sse.PatchElements(s.dashboardFrag(), datastar.WithModeInner(), datastar.WithSelector("#dashboard"))
-	_ = sse.PatchSignals(mustJSON(map[string]any{"toast": toastMsg(false, res)}))
+	if frag, err := s.logsFrag(); err == nil {
+		_ = sse.PatchElements(frag, datastar.WithModeInner(), datastar.WithSelector("#logs"))
+	} else {
+		log.Printf("post-push logs: %v", err)
+	}
+	_ = sse.PatchSignals(mustJSON(map[string]any{
+		"showActionResult": showResult, "toast": toastMsg(false, res),
+	}))
 }
 
 // runTraktImport accepts the Trakt data-export ZIP (trakt.tv → Settings →
@@ -1418,35 +1439,41 @@ func (s *Server) runTraktImport(w http.ResponseWriter, r *http.Request) {
 		// the Items view without opening each detail card.
 		s.prewarmLibrary()
 	}
-	s.patch(w, r, "actions", `<div class="log-lines"><div class="line `+lineClass(msg)+`">`+msg+`</div></div>`)
-}
-
-// ---- settings ----
-
-type settingsData struct {
-	Values   map[string]any
-	SigJSON  template.HTML
-	Services []healthStatus
-	Msg      string
-	OK       bool
-}
-
-func (s *Server) partialSettings(w http.ResponseWriter, r *http.Request) {
-	fragID := "settings"
-	settings, _ := s.store.AllSettings()
-	vals := settingsValues(settings)
-	frag, err := s.render("settings", settingsData{
-		Values: vals, SigJSON: sigJSON(vals), Services: s.health(),
+	frag, err := s.render("actionResult", actionResultData{
+		Title: "Trakt import",
+		Lines: []string{msg},
 	})
 	if err != nil {
 		http.Error(w, err.Error(), 500)
 		return
 	}
-	s.patch(w, r, fragID, frag)
+	sse := datastar.NewSSE(w, r)
+	_ = sse.PatchElements(frag, datastar.WithModeInner(), datastar.WithSelector("#actions-result"))
+	_ = sse.PatchElements(s.dashboardFrag(), datastar.WithModeInner(), datastar.WithSelector("#dashboard"))
+	_ = sse.PatchSignals(mustJSON(map[string]any{"showActionResult": true}))
+}
+
+// ---- settings ----
+
+type settingsData struct {
+	Msg string
+	OK  bool
+}
+
+func (s *Server) partialSettings(w http.ResponseWriter, r *http.Request) {
+	settings, _ := s.store.AllSettings()
+	vals := settingsValues(settings)
+	frag, err := s.render("settings", settingsData{})
+	if err != nil {
+		http.Error(w, err.Error(), 500)
+		return
+	}
+	sse := datastar.NewSSE(w, r)
+	_ = sse.PatchSignals(mustJSON(nestSignals(vals)))
+	_ = sse.PatchElements(frag, datastar.WithModeInner(), datastar.WithSelector("#settings"))
 }
 
 func (s *Server) saveSettings(w http.ResponseWriter, r *http.Request) {
-	fragID := "settings"
 	var sig map[string]any
 	if err := datastar.ReadSignals(r, &sig); err != nil {
 		http.Error(w, err.Error(), 400)
@@ -1454,16 +1481,27 @@ func (s *Server) saveSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	sig = flattenSignals(sig)
 	msg, ok := s.applySettings(sig)
-	settings, _ := s.store.AllSettings()
-	vals := settingsValues(settings)
-	frag, err := s.render("settings", settingsData{
-		Values: vals, SigJSON: sigJSON(vals), Services: s.health(), Msg: msg, OK: ok,
-	})
+	statusFrag, err := s.render("settingsStatus", settingsData{Msg: msg, OK: ok})
 	if err != nil {
 		http.Error(w, err.Error(), 500)
 		return
 	}
-	s.patch(w, r, fragID, frag)
+	if !ok {
+		s.patch(w, r, "settings-status", statusFrag)
+		return
+	}
+	settings, _ := s.store.AllSettings()
+	vals := settingsValues(settings)
+	actionsFrag, err := s.render("actions", s.actionsData())
+	if err != nil {
+		http.Error(w, err.Error(), 500)
+		return
+	}
+	sse := datastar.NewSSE(w, r)
+	_ = sse.PatchSignals(mustJSON(nestSignals(vals)))
+	_ = sse.PatchElements(statusFrag, datastar.WithModeInner(), datastar.WithSelector("#settings-status"))
+	_ = sse.PatchElements(actionsFrag, datastar.WithModeInner(), datastar.WithSelector("#actions-controls"))
+	_ = sse.PatchElements(s.dashboardFrag(), datastar.WithModeInner(), datastar.WithSelector("#dashboard"))
 }
 
 func (s *Server) applySettings(sig map[string]any) (string, bool) {
@@ -1561,8 +1599,7 @@ func isBoolSetting(key string) bool {
 
 // ---- logs ----
 
-func (s *Server) partialLogs(w http.ResponseWriter, r *http.Request) {
-	fragID := "logs"
+func (s *Server) logsFrag() (string, error) {
 	lines := []string{"no runs yet"}
 	if v, ok, _ := s.store.GetSetting("_last_run"); ok {
 		var lr struct {
@@ -1582,12 +1619,16 @@ func (s *Server) partialLogs(w http.ResponseWriter, r *http.Request) {
 			lines = []string{"No changes or errors in the last run."}
 		}
 	}
-	frag, err := s.render("logs", struct{ Lines []string }{lines})
+	return s.render("logs", struct{ Lines []string }{lines})
+}
+
+func (s *Server) partialLogs(w http.ResponseWriter, r *http.Request) {
+	frag, err := s.logsFrag()
 	if err != nil {
 		http.Error(w, err.Error(), 500)
 		return
 	}
-	s.patch(w, r, fragID, frag)
+	s.patch(w, r, "logs", frag)
 }
 
 // ---- persistence helpers ----
@@ -1734,11 +1775,6 @@ func (s *Server) tmdbPosterFallback(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Cache-Control", "public, max-age=86400")
 	http.Redirect(w, r, string(u), http.StatusFound)
-}
-
-func sigJSON(vals map[string]any) template.HTML {
-	b, _ := json.Marshal(nestSignals(vals))
-	return template.HTML(template.HTMLEscapeString(string(b)))
 }
 
 // nestSignals converts flat dotted keys ("jellyfin.url") into nested objects,
