@@ -1,6 +1,6 @@
 module watch-sync
 
-go 1.26.5
+go 1.27.4
 
 require (
 	github.com/joho/godotenv v1.5.1
