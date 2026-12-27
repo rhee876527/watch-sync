@@ -246,7 +246,6 @@ func (e *Engine) pushTargetMode(ctx context.Context, target Service, kind string
 				if guardNeeded(prev, cur, known) {
 					_ = e.Store.UpsertSynced(guardRow(key, name, it, prev))
 				}
-				res.Lines = append(res.Lines, fmt.Sprintf("⤳ %s %s: unchanged", name, it.Title))
 				continue
 			}
 			// A row whose last push failed but whose target already reports the
@@ -256,7 +255,7 @@ func (e *Engine) pushTargetMode(ctx context.Context, target Service, kind string
 			if prev.LastError != "" && targetWatched(row, name) && !wantsPositionWrite(it) {
 				res.Skipped++
 				_ = e.Store.UpsertSynced(guardRow(key, name, it, prev))
-				res.Lines = append(res.Lines, fmt.Sprintf("⤳ %s %s: unchanged (stale error cleared)", name, it.Title))
+				res.Lines = append(res.Lines, fmt.Sprintf("⤳ %s %s: stale error cleared", name, it.Title))
 				continue
 			}
 			// Forward-only (no stack change): if nothing changed since the
@@ -268,7 +267,6 @@ func (e *Engine) pushTargetMode(ctx context.Context, target Service, kind string
 			retry := retryDue(prev) || (retryFailed && prev.LastError != "")
 			if known && !changed(cur, prev) && !retry {
 				res.Skipped++
-				res.Lines = append(res.Lines, fmt.Sprintf("⤳ %s %s: unchanged", name, it.Title))
 				continue
 			}
 			// Sync-guard: if the target already reports the watched state we
@@ -281,7 +279,6 @@ func (e *Engine) pushTargetMode(ctx context.Context, target Service, kind string
 				if guardNeeded(prev, cur, known) {
 					_ = e.Store.UpsertSynced(guardRow(key, name, it, prev))
 				}
-				res.Lines = append(res.Lines, fmt.Sprintf("⤳ %s %s: unchanged", name, it.Title))
 				continue
 			}
 		}

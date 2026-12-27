@@ -1569,7 +1569,18 @@ func (s *Server) partialLogs(w http.ResponseWriter, r *http.Request) {
 			Lines []string
 		}
 		_ = json.Unmarshal(v, &lr)
-		lines = lr.Lines
+		lines = lines[:0]
+		for _, l := range lr.Lines {
+			// Older runs persisted per-item no-op lines; hide them so the log
+			// stays useful until the next run overwrites the record.
+			if strings.HasSuffix(l, ": unchanged") {
+				continue
+			}
+			lines = append(lines, l)
+		}
+		if len(lines) == 0 {
+			lines = []string{"No changes or errors in the last run."}
+		}
 	}
 	frag, err := s.render("logs", struct{ Lines []string }{lines})
 	if err != nil {

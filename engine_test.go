@@ -442,7 +442,7 @@ func TestSettingsRoundTrip(t *testing.T) {
 // TestEngine_PushSkipsWhenTargetAlreadyHasState verifies the sync-guard
 // (fix-watch-date-loop.md §4): when the target's own library already reports
 // the item as watched, a source-only timestamp change must not trigger a
-// push — the write is skipped, logged as unchanged, and the current
+// push — the write is skipped silently (no log line), and the current
 // fingerprint becomes the new baseline (resolution "target").
 func TestEngine_PushSkipsWhenTargetAlreadyHasState(t *testing.T) {
 	st, err := OpenStore(":memory:")
@@ -491,14 +491,13 @@ func TestEngine_PushSkipsWhenTargetAlreadyHasState(t *testing.T) {
 	if res.Failed != 0 {
 		t.Fatalf("failed=%d, want 0", res.Failed)
 	}
-	unchanged := 0
+	if res.Skipped == 0 {
+		t.Fatalf("skipped=%d, want > 0", res.Skipped)
+	}
 	for _, l := range res.Lines {
 		if strings.Contains(l, "unchanged") {
-			unchanged++
+			t.Fatalf("unchanged items must not emit log lines, got %q", l)
 		}
-	}
-	if unchanged == 0 {
-		t.Fatalf("expected unchanged lines, got %+v", res.Lines)
 	}
 
 	// The guard records the new fingerprint as the baseline with resolution
