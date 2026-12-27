@@ -5,7 +5,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"time"
 )
 
 // displayRow is one rendered row in the Items view: either a single library
@@ -109,7 +108,10 @@ func collapseEpisodes(rows []LibraryRow, enable bool) []displayRow {
 // was folded in, otherwise the first episode); it is not counted as an episode.
 func aggregate(rep LibraryRow, members []LibraryRow) displayRow {
 	g := displayRow{Row: rep, IsGroup: true, Count: len(members), Episodes: members}
-	var last time.Time
+	// The folded series row can carry newer activity than any episode row
+	// (e.g. a Stremio rewatch updates the series-level lastWatched), so seed
+	// recency from it before scanning members.
+	last := rep.LastPlayedAt
 	var seasons []int
 	seenSeason := map[int]bool{}
 	for _, m := range members {

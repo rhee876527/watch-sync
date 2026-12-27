@@ -92,13 +92,13 @@ CREATE TABLE IF NOT EXISTS cache (
 ) STRICT;
 
 -- Per-series baseline for forward-only per-episode Stremio watch dates
--- (stremio_episodes.go): the watched-set and series-level lastWatched of the
--- last pull sweep, so newly-appeared watched bits can be stamped with the
--- timestamp Stremio reported when they appeared, instead of giving every
--- episode the one series-level date.
+-- (stremio_episodes.go): the watched-set, series-level lastWatched, and last
+-- video_id of the previous pull sweep, so newly-appeared watched bits and
+-- replays of already-watched episodes can be stamped with the timestamp
+-- Stremio reported, instead of giving every episode the one series-level date.
 CREATE TABLE IF NOT EXISTS stremio_baseline (
   series_id  TEXT PRIMARY KEY,
-  payload    TEXT NOT NULL,   -- JSON {mask:[episode video ids], ts:RFC3339|""}
+  payload    TEXT NOT NULL,   -- JSON {mask:[episode video ids], ts:RFC3339|"", video_id:string}
   updated_at TEXT NOT NULL
 ) STRICT;
 
@@ -697,46 +697,67 @@ func (s *Store) ClearMetaCache() error {
 // ---- stremio pull baseline ----
 
 // stremioBaselineState is what a watched series' pull sweep remembers: the set
-// of watched episode ids as-of that sweep and the series-level lastWatched
-// value Stremio reported then. ts is RFC3339 or "" when Stremio reported no
-// timestamp that sweep.
+// of watched episode ids as-of that sweep, the series-level lastWatched value
+// Stremio reported then, and the series' last-watched video id (identifies
+// which already-watched episode was replayed). ts is RFC3339 or "" when
+// Stremio reported no timestamp that sweep; video_id is optional (legacy
+// payloads omit it).
 type stremioBaselineState struct {
-	Mask []string `json:"mask"`
-	TS   string   `json:"ts"`
+	Mask    []string `json:"mask"`
+	TS      string   `json:"ts"`
+	VideoID string   `json:"video_id,omitempty"`
+}
+
+// GetStremioBaselineState returns the full last-sweep baseline for a series.
+// ok=false when no baseline exists yet (the sweep that first sees the show
+// hands off today's shared-date behavior).
+func (s *Store) GetStremioBaselineState(pid string) (stremioBaselineState, bool, error) {
+	var b stremioBaselineState
+	var payload string
+	err := s.db.QueryRow(`SELECT payload FROM stremio_baseline WHERE series_id = ?`, pid).Scan(&payload)
+	if err == sql.ErrNoRows {
+		return b, false, nil
+	}
+	if err != nil {
+		return b, false, err
+	}
+	if err := json.Unmarshal([]byte(payload), &b); err != nil {
+		return b, false, err
+	}
+	return b, true, nil
 }
 
 // GetStremioBaseline returns the last sweep's watched-set and series
 // lastWatched for a series. ok=false when no baseline exists yet (the sweep
-// that first sees the show handsoff today's shared-date behavior).
+// that first sees the show hands off today's shared-date behavior).
 func (s *Store) GetStremioBaseline(pid string) (mask []string, ts string, ok bool, err error) {
-	var payload string
-	err = s.db.QueryRow(`SELECT payload FROM stremio_baseline WHERE series_id = ?`, pid).Scan(&payload)
-	if err == sql.ErrNoRows {
-		return nil, "", false, nil
-	}
-	if err != nil {
-		return nil, "", false, err
-	}
-	var b stremioBaselineState
-	if err := json.Unmarshal([]byte(payload), &b); err != nil {
-		return nil, "", false, err
+	b, ok, err := s.GetStremioBaselineState(pid)
+	if err != nil || !ok {
+		return nil, "", ok, err
 	}
 	return b.Mask, b.TS, true, nil
 }
 
-// SetStremioBaseline records the current sweep's watched state for a series.
-// Persisted on every sweep even when nothing changed — Stremio bumps lastWatched
-// on plain replays without adding watched bits, so ts must track the latest
-// timestamp or the next genuinely-new episodes would be stamped with an old one.
-func (s *Store) SetStremioBaseline(pid string, mask []string, ts string) error {
-	b, err := json.Marshal(stremioBaselineState{Mask: mask, TS: ts})
+// SetStremioBaselineState records the current sweep's watched state for a
+// series. Persisted on every sweep even when nothing changed — Stremio bumps
+// lastWatched on plain replays without adding watched bits, so ts/video_id
+// must track the latest activity or the next new/replayed episode would be
+// stamped with stale state.
+func (s *Store) SetStremioBaselineState(pid string, b stremioBaselineState) error {
+	payload, err := json.Marshal(b)
 	if err != nil {
 		return err
 	}
 	_, err = s.db.Exec(`INSERT INTO stremio_baseline(series_id, payload, updated_at) VALUES(?,?,?)
 		ON CONFLICT(series_id) DO UPDATE SET payload=excluded.payload, updated_at=excluded.updated_at`,
-		pid, string(b), now())
+		pid, string(payload), now())
 	return err
+}
+
+// SetStremioBaseline records the current sweep's watched state for a series
+// without a video id (legacy convenience wrapper).
+func (s *Store) SetStremioBaseline(pid string, mask []string, ts string) error {
+	return s.SetStremioBaselineState(pid, stremioBaselineState{Mask: mask, TS: ts})
 }
 
 // StremioEpisodeDates returns, keyed by Stremio video id "{pid}:{season}:{ep}",

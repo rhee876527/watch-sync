@@ -137,7 +137,9 @@ Stremio stores a series as one record: a watched bitmask (which episodes) plus
 a single series-level `lastWatched` — there are no per-episode timestamps.
 watch-sync recovers per-episode dates **forward-only** by diffing consecutive
 pulls (newly-watched episodes get the `lastWatched` of the sweep where they
-appeared); episodes already watched when the feature starts keep one shared
+appeared; a rewatch of an already-watched episode is detected from the series
+`lastWatched` advancing together with `state.video_id`, and re-stamps that
+episode); episodes already watched when the feature starts keep one shared
 date because Stremio never stored anything better. Dates are approximations —
 from normal playback they're ~the completion time, from a manual mark the
 episode's release date. See `schema.md` → `stremio_baseline`.

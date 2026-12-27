@@ -317,6 +317,126 @@ func TestStremioBaselineNoNewEpisodesNoRestamp(t *testing.T) {
 	}
 }
 
+func TestStremioBaselineRewatchUpdatesVideoEpisode(t *testing.T) {
+	pid := "tt7000006"
+	eps := [][2]int{{1, 1}, {1, 2}, {2, 1}}
+	s := seedStremioSeriesStore(t, pid, eps, map[[2]int]bool{{1, 1}: true, {1, 2}: true})
+	first := pullAndSnapshot(t, s)
+
+	t1 := mustT(t, "2026-07-29T17:22:01Z")
+	for _, se := range [][2]int{{1, 1}, {1, 2}} {
+		if !first[se].Equal(t1) {
+			t.Fatalf("first sweep episode %v date = %v, want %v", se, first[se], t1)
+		}
+	}
+
+	// Rewatch ep 1:1: bitmask unchanged, lastWatched advances, video_id names
+	// the replayed episode. Only that episode's date should move.
+	s.lib[pid].State.VideoID = pid + ":1:1"
+	s.lib[pid].State.LastWatched = "2026-08-05T23:00:00.500Z"
+	second := pullAndSnapshot(t, s)
+
+	t2Raw := mustT(t, "2026-08-05T23:00:00.500Z")
+	t2 := mustT(t, "2026-08-05T23:00:00Z")
+	if !second[[2]int{1, 1}].Equal(t2Raw) {
+		t.Fatalf("replayed 1:1 date = %v, want %v", second[[2]int{1, 1}], t2Raw)
+	}
+	if !second[[2]int{1, 2}].Equal(t1) {
+		t.Fatalf("unreplayed 1:2 date drifted to %v, want %v", second[[2]int{1, 2}], t1)
+	}
+	bl, ok, err := s.Store.GetStremioBaselineState(pid)
+	if err != nil || !ok {
+		t.Fatalf("baseline after rewatch: ok=%v err=%v", ok, err)
+	}
+	if bl.TS != "2026-08-05T23:00:00Z" || bl.VideoID != pid+":1:1" {
+		t.Fatalf("baseline ts/video_id = %q/%q, want %q/%q", bl.TS, bl.VideoID, "2026-08-05T23:00:00Z", pid+":1:1")
+	}
+
+	// Fractional-second noise in the same second must not look like another
+	// replay on the next sweep.
+	s.lib[pid].State.LastWatched = "2026-08-05T23:00:00.900Z"
+	third := pullAndSnapshot(t, s)
+	if !third[[2]int{1, 1}].Equal(t2) {
+		t.Fatalf("unchanged second re-stamped 1:1 to %v, want %v", third[[2]int{1, 1}], t2)
+	}
+
+	// A later replay of a different already-watched episode moves only it.
+	s.lib[pid].State.VideoID = pid + ":1:2"
+	s.lib[pid].State.LastWatched = "2026-08-06T10:15:30Z"
+	fourth := pullAndSnapshot(t, s)
+	t3 := mustT(t, "2026-08-06T10:15:30Z")
+	if !fourth[[2]int{1, 2}].Equal(t3) {
+		t.Fatalf("replayed 1:2 date = %v, want %v", fourth[[2]int{1, 2}], t3)
+	}
+	if !fourth[[2]int{1, 1}].Equal(t2) {
+		t.Fatalf("earlier replayed 1:1 date drifted to %v, want %v", fourth[[2]int{1, 1}], t2)
+	}
+}
+
+func TestStremioBaselineRewatchDoesNotRegressNewerStoredDate(t *testing.T) {
+	pid := "tt7000007"
+	eps := [][2]int{{1, 1}, {1, 2}}
+	s := seedStremioSeriesStore(t, pid, eps, map[[2]int]bool{{1, 1}: true, {1, 2}: true})
+	pullAndSnapshot(t, s)
+
+	// Store a future date for 1:1 (e.g. from another prior activity), then
+	// present an older lastWatched advance naming 1:1 as replay target.
+	future := mustT(t, "2026-09-01T00:00:00Z")
+	season, episode := 1, 1
+	if err := s.Store.UpsertLibrary("stremio", []Item{{
+		ProviderID: pid, Type: Episode, Title: "Test Show",
+		Season: &season, Episode: &episode,
+		Watched: true, WatchedAt: future, LastPlayedAt: future,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	s.lib[pid].State.VideoID = pid + ":1:1"
+	s.lib[pid].State.LastWatched = "2026-08-05T23:00:00Z"
+	second := pullAndSnapshot(t, s)
+	if !second[[2]int{1, 1}].Equal(future) {
+		t.Fatalf("replay regressed 1:1 date from %v to %v", future, second[[2]int{1, 1}])
+	}
+}
+
+func TestStremioBaselineLegacyWithoutVideoIDRecoversReplay(t *testing.T) {
+	pid := "tt7000008"
+	eps := [][2]int{{1, 1}, {1, 2}}
+	s := seedStremioSeriesStore(t, pid, eps, map[[2]int]bool{{1, 1}: true, {1, 2}: true})
+	pullAndSnapshot(t, s)
+
+	// Simulate an older binary that advanced the baseline ts without recording
+	// the replay's video_id, leaving episode dates at t1.
+	t2s := "2026-08-05T23:00:00.500Z"
+	ids := idsFor(pid, eps)
+	if err := s.Store.SetStremioBaseline(pid, ids, "2026-08-05T23:00:00Z"); err != nil {
+		t.Fatal(err)
+	}
+	s.lib[pid].State.VideoID = pid + ":1:2"
+	s.lib[pid].State.LastWatched = t2s
+
+	second := pullAndSnapshot(t, s)
+	t1 := mustT(t, "2026-07-29T17:22:01Z")
+	t2Raw := mustT(t, t2s)
+	t2 := mustT(t, "2026-08-05T23:00:00Z")
+	if !second[[2]int{1, 2}].Equal(t2Raw) {
+		t.Fatalf("legacy replay 1:2 date = %v, want %v", second[[2]int{1, 2}], t2Raw)
+	}
+	if !second[[2]int{1, 1}].Equal(t1) {
+		t.Fatalf("legacy unreplayed 1:1 date = %v, want %v", second[[2]int{1, 1}], t1)
+	}
+	bl, ok, err := s.Store.GetStremioBaselineState(pid)
+	if err != nil || !ok || bl.VideoID != pid+":1:2" {
+		t.Fatalf("legacy baseline after upgrade = %+v ok=%v err=%v", bl, ok, err)
+	}
+
+	// Once video_id is recorded, the same second does not re-stamp again.
+	s.lib[pid].State.LastWatched = "2026-08-05T23:00:00.900Z"
+	third := pullAndSnapshot(t, s)
+	if !third[[2]int{1, 2}].Equal(t2) {
+		t.Fatalf("recorded replay re-stamped 1:2 to %v, want %v", third[[2]int{1, 2}], t2)
+	}
+}
+
 func TestStremioBaselineListGrowthDatesByID(t *testing.T) {
 	pid := "tt7000004"
 	eps1 := [][2]int{{1, 1}, {1, 2}}

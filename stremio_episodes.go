@@ -151,6 +151,17 @@ func nextSeriesWatched(current string, ids []string, target string, mark bool) (
 	return encodeStremioBitfield(watched, ids), true
 }
 
+// afterSecond reports whether a is strictly later than b at the whole-second
+// precision persisted in library timestamps (timeStr drops sub-second parts).
+// Stremio's lastWatched carries milliseconds, so comparing raw instants would
+// make an unchanged timestamp look newer on every sweep.
+func afterSecond(a, b time.Time) bool {
+	if a.IsZero() {
+		return false
+	}
+	return a.UTC().Truncate(time.Second).After(b.UTC().Truncate(time.Second))
+}
+
 // seriesEpisodeIDs loads the show's ordered episode ids from the cached
 // Cinemeta blob. nil when the metadata hasn't been cached yet.
 func (s *Stremio) seriesEpisodeIDs(pid string) []string {
@@ -182,15 +193,19 @@ func (s *Stremio) seriesEpisodeIDs(pid string) []string {
 //     this sweep's lastWatched.
 //   - An episode the baseline already knew keeps whatever stremio_played_at the
 //     snapshot currently holds (re-emitted here so the upsert doesn't overwrite
-//     it with the shared series stamp).
+//     it with the shared series stamp), unless Stremio's lastWatched advanced
+//     and state.video_id identifies that same already-watched episode as the
+//     replayed one — then it is re-stamped with the new lastWatched.
 //
-// The baseline (mask + timestamp) is persisted on EVERY sweep, even when the
-// set is unchanged — Stremio bumps lastWatched on plain replays without adding
-// bits, so ts must track the latest value or the next genuinely-new episodes
-// would be stamped with a stale one. Attached dates are inherently approximate:
-// Playback completion sets lastWatched to ~now; manual mark and whole-series
-// mark set it to the newest video's RELEASE date; and a batch watched between
-// two sweeps all inherit one timestamp.
+// The baseline (mask + timestamp + video id) is persisted on EVERY sweep, even
+// when the set is unchanged — Stremio bumps lastWatched and video_id on plain
+// replays without adding bits, so both must track the latest activity or the
+// next new/replayed episode would be stamped with stale state. Only the most
+// recent replay can be recovered when multiple episodes are replayed between
+// sweeps. Attached dates are inherently approximate: Playback completion sets
+// lastWatched to ~now; manual mark and whole-series mark set it to the newest
+// video's RELEASE date; and a batch watched between two sweeps all inherit one
+// timestamp.
 func (s *Stremio) seriesEpisodes(it *stLibItem) []Item {
 	if s.Store == nil || it.Type != "series" {
 		return nil
@@ -207,9 +222,9 @@ func (s *Stremio) seriesEpisodes(it *stLibItem) []Item {
 		return nil
 	}
 
-	prevMask, _, hasBaseline, _ := s.Store.GetStremioBaseline(it.ID)
+	prev, hasBaseline, _ := s.Store.GetStremioBaselineState(it.ID)
 	seen := map[string]bool{}
-	for _, id := range prevMask {
+	for _, id := range prev.Mask {
 		seen[id] = true
 	}
 	isNew := map[string]bool{}
@@ -224,6 +239,31 @@ func (s *Stremio) seriesEpisodes(it *stLibItem) []Item {
 	}
 
 	curT := firstTime(it.State.LastWatched, it.State.Watched)
+	// A replay leaves the watched bitmask unchanged but bumps lastWatched and
+	// points state.video_id at the episode. Detect the advance at persisted
+	// (whole-second) precision so fractional seconds in lastWatched do not look
+	// like a new replay on every sweep.
+	tsAdvanced, sameSecond := false, false
+	if !curT.IsZero() {
+		if !hasBaseline || prev.TS == "" {
+			tsAdvanced = true
+		} else if prevT, err := time.Parse(time.RFC3339, prev.TS); err != nil || afterSecond(curT, prevT) {
+			tsAdvanced = true
+		} else {
+			sameSecond = !afterSecond(prevT, curT)
+		}
+	}
+	replayID := ""
+	if hasBaseline && !curT.IsZero() && it.State.VideoID != "" && watched[it.State.VideoID] {
+		// A legacy baseline predating video_id tracking has no recorded
+		// video_id; accept the current one when lastWatched is unchanged (e.g.
+		// an older binary already consumed the replay) so the replay is not
+		// lost on upgrade.
+		if tsAdvanced || (prev.VideoID == "" && sameSecond) {
+			replayID = it.State.VideoID
+		}
+	}
+
 	// Ordered current watched set — the baseline mask for the next sweep.
 	cur := make([]string, 0, len(watched))
 	for _, id := range ids {
@@ -231,7 +271,11 @@ func (s *Stremio) seriesEpisodes(it *stLibItem) []Item {
 			cur = append(cur, id)
 		}
 	}
-	_ = s.Store.SetStremioBaseline(it.ID, cur, timeStr(curT))
+	_ = s.Store.SetStremioBaselineState(it.ID, stremioBaselineState{
+		Mask:    cur,
+		TS:      timeStr(curT),
+		VideoID: it.State.VideoID,
+	})
 
 	var out []Item
 	for _, id := range ids {
@@ -265,6 +309,11 @@ func (s *Stremio) seriesEpisodes(it *stLibItem) []Item {
 					date = t
 				}
 			}
+		}
+		// Replayed already-watched episode: Stremio's lastWatched advanced and
+		// video_id names this episode. Move its date forward (never regress).
+		if id == replayID && afterSecond(curT, date) {
+			date = curT
 		}
 		if !date.IsZero() {
 			item.LastPlayedAt = date

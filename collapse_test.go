@@ -170,6 +170,37 @@ func TestCollapseAggregates(t *testing.T) {
 	}
 }
 
+func TestCollapseGroupRecencyIncludesSeriesRow(t *testing.T) {
+	t1 := mustT(t, "2026-01-01T00:00:00Z")
+	t2 := mustT(t, "2026-06-01T00:00:00Z")
+	t3 := mustT(t, "2026-07-01T00:00:00Z")
+
+	series := seriesRow("tt1")
+	series.Watched = true
+	series.WatchedAt, series.LastPlayedAt = t2, t2
+	e1 := epRow("tt1", 1, 1)
+	e1.Watched = true
+	e1.WatchedAt, e1.LastPlayedAt = t1, t1
+	e2 := epRow("tt1", 1, 2)
+	e2.Watched = true
+	e2.WatchedAt, e2.LastPlayedAt = t1, t1
+
+	out := collapseEpisodes([]LibraryRow{series, e1, e2}, true)
+	if len(out) != 1 || !out[0].IsGroup {
+		t.Fatalf("expected one group, got %+v", out)
+	}
+	if !out[0].Row.LastPlayedAt.Equal(t2) || !out[0].Row.WatchedAt.Equal(t2) {
+		t.Fatalf("group recency = %v, want series activity %v", out[0].Row.LastPlayedAt, t2)
+	}
+
+	// A member newer than the series row still wins.
+	e2.WatchedAt, e2.LastPlayedAt = t3, t3
+	out = collapseEpisodes([]LibraryRow{series, e1, e2}, true)
+	if !out[0].Row.LastPlayedAt.Equal(t3) || !out[0].Row.WatchedAt.Equal(t3) {
+		t.Fatalf("group recency = %v, want newest member %v", out[0].Row.LastPlayedAt, t3)
+	}
+}
+
 func TestSortByRecency(t *testing.T) {
 	mk := func(title string, year string, watched bool, at string) displayRow {
 		d := displayRow{Row: libraryRowFor(Item{Type: Movie, Title: title, Watched: watched})}
