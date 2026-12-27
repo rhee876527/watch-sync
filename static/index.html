@@ -118,25 +118,46 @@ if ('serviceWorker' in navigator) {
     if (!iso) { return; }
     var d = new Date(iso);
     if (isNaN(d.getTime())) { return; }
+    var text;
     try {
-      el.textContent = d.toLocaleString([], { dateStyle: 'medium', timeStyle: 'medium' });
-    } catch (e) {}
+      text = d.toLocaleString([], { dateStyle: 'medium', timeStyle: 'medium' });
+    } catch (e) { return; }
+    if (el.textContent !== text) { el.textContent = text; }
   }
   function scan(root) {
+    if (!root) { return; }
+    if (root.nodeType === 3) { root = root.parentElement; }
     if (!root || !root.querySelectorAll) { return; }
     if (root.matches && root.matches('time[data-local-time]')) { fmt(root); }
     root.querySelectorAll('time[data-local-time]').forEach(fmt);
   }
   scan(document);
-  // Datastar patches fragments in and out, so watch for new <time> elements.
+  // Datastar morphs fragments in place, so timestamps can be inserted or
+  // rewritten without replacing the <time> element. Watch all three paths.
   new MutationObserver(function (muts) {
     for (var i = 0; i < muts.length; i++) {
-      var added = muts[i].addedNodes;
-      for (var j = 0; j < added.length; j++) {
-        if (added[j].nodeType === 1) { scan(added[j]); }
+      var m = muts[i];
+      if (m.type === 'childList') {
+        for (var j = 0; j < m.addedNodes.length; j++) {
+          var n = m.addedNodes[j];
+          if (n.nodeType === 1) { scan(n); }
+          else if (n.nodeType === 3 && n.parentElement &&
+                   n.parentElement.matches('time[data-local-time]')) {
+            fmt(n.parentElement);
+          }
+        }
+      } else if (m.type === 'characterData') {
+        var parent = m.target.parentElement;
+        var time = parent && parent.closest && parent.closest('time[data-local-time]');
+        if (time) { fmt(time); } else { scan(parent); }
+      } else {
+        scan(m.target);
       }
     }
-  }).observe(document.documentElement, { childList: true, subtree: true });
+  }).observe(document.documentElement, {
+    childList: true, characterData: true, attributes: true,
+    attributeFilter: ['datetime'], subtree: true,
+  });
 })();
 </script>
 
