@@ -24,7 +24,7 @@ const fragTemplates = `
   {{end}}
 </div>
 
-<p class="hint">Last run: {{if .LastRun}}{{.LastRun}}{{else}}never{{end}} · syncs only write changes that happened after the first sync</p>
+<p class="hint">Last run: {{if .LastRun}}<time data-local-time datetime="{{.LastRun}}">{{.LastRun}}</time>{{else}}never{{end}} · syncs only write changes that happened after the first sync</p>
 {{end}}
 
 {{define "items"}}

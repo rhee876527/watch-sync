@@ -95,6 +95,38 @@ if ('serviceWorker' in navigator) {
 </script>
 
 <script>
+// Render server-stamped timestamps in the browser's local timezone. The
+// element's text stays as the server's UTC value as a fallback if conversion
+// isn't possible (no JS, unsupported date).
+(function () {
+  function fmt(el) {
+    var iso = el.getAttribute('datetime');
+    if (!iso) { return; }
+    var d = new Date(iso);
+    if (isNaN(d.getTime())) { return; }
+    try {
+      el.textContent = d.toLocaleString([], { dateStyle: 'medium', timeStyle: 'medium' });
+    } catch (e) {}
+  }
+  function scan(root) {
+    if (!root || !root.querySelectorAll) { return; }
+    if (root.matches && root.matches('time[data-local-time]')) { fmt(root); }
+    root.querySelectorAll('time[data-local-time]').forEach(fmt);
+  }
+  scan(document);
+  // Datastar patches fragments in and out, so watch for new <time> elements.
+  new MutationObserver(function (muts) {
+    for (var i = 0; i < muts.length; i++) {
+      var added = muts[i].addedNodes;
+      for (var j = 0; j < added.length; j++) {
+        if (added[j].nodeType === 1) { scan(added[j]); }
+      }
+    }
+  }).observe(document.documentElement, { childList: true, subtree: true });
+})();
+</script>
+
+<script>
 // Smart image loading: a transient failure is retried (cache-busted, with
 // backoff), then we step down to a deterministic fallback URL, then give up
 // gracefully (hiding the element instead of showing a broken image).
