@@ -324,6 +324,8 @@ tr.ep .item-title.dim { color: var(--muted); }
     padding: .6rem .75rem calc(3.6rem + env(safe-area-inset-bottom));
   }
 
+  .logout { min-width: 44px; min-height: 44px; }
+
   .filters { flex-direction: column; }
   .filters select, .filters input, input[type=text], input[type=password], input[type=url], input[type=number], select {
     min-height: 44px;
@@ -399,6 +401,13 @@ tr.ep .item-title.dim { color: var(--muted); }
   .modal-card > .row {
     margin: 1rem .9rem .2rem;
   }
+  #logout-confirm .modal-card {
+    width: calc(100% - 2rem);
+    margin-bottom: 1rem;
+    border-radius: var(--radius);
+    padding-inline: 1rem;
+  }
+  #logout-confirm .modal-card > .row { margin: 1rem 0 0; }
 
   .toast { bottom: calc(1.5rem + env(safe-area-inset-bottom)); }
 
@@ -434,13 +443,15 @@ tr.ep .item-title.dim { color: var(--muted); }
 
 /* ---- nav logout ---- */
 .logout {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   flex-shrink: 0;
-  text-decoration: none;
-  color: var(--muted);
-  border: 1px solid transparent;
-  background: transparent;
-  padding: .4rem .5rem;
+  padding: .45rem;
+  border: 1px solid var(--border);
   border-radius: 8px;
-  font: inherit;
+  background: var(--card);
+  color: var(--fg);
+  line-height: 0;
 }
-.logout:hover { color: var(--fg); border-color: var(--border); }
+.logout:hover { border-color: var(--accent); }
