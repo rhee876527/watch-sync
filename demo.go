@@ -11,8 +11,9 @@ import (
 // The -dev flag registers these instead of the real clients so the whole
 // sync loop (pull, reconcile, forward-only auto-push, push buttons, Trakt
 // import, dashboard health) can be exercised without credentials or a
-// running server. State persists in the settings table under _demo_* keys
-// (skipped by the settings UI, serve.go), so a push shows up on the next pull.
+// running server. State persists in the store's settings table under _demo_*
+// keys (skipped by the settings UI, serve.go), so a push shows up on the next
+// pull. In -dev mode that store is an ephemeral in-memory database.
 type demoService struct {
 	name  string
 	store *Store

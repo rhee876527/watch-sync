@@ -211,23 +211,29 @@ func shortTime(v any) string {
 	return ""
 }
 
-func runServe(dbPath, addr string, dev bool) {
-	st, err := OpenStore(dbPath)
+// prepareServer opens the store and builds the server without starting any
+// background work. Keeping this separate from runServe lets tests exercise the
+// exact store-selection path used by the command.
+func prepareServer(dbPath string, dev bool) (*Server, *Store, error) {
+	st, err := openStore(dbPath, dev)
 	if err != nil {
-		log.Fatalf("open %s: %v", dbPath, err)
+		return nil, nil, err
+	}
+	sv := NewServer(st, dev)
+	sv.loadToken()
+	return sv, st, nil
+}
+
+func runServe(dbPath, addr string, dev bool) {
+	sv, st, err := prepareServer(dbPath, dev)
+	if err != nil {
+		log.Fatalf("%v", err)
 	}
 	defer st.Close()
 
 	if dev {
-		fmt.Println("demo mode (-dev): using seeded fake Jellyfin/Stremio/Trakt data, real services are ignored")
-		// -dev is a scratch mode: refetch metadata from live sources on every
-		// run instead of serving up-to-15-day-old static-meta cache entries.
-		if err := st.ClearMetaCache(); err != nil {
-			log.Fatalf("clear meta cache: %v", err)
-		}
+		fmt.Println("demo mode (-dev): using seeded fake Jellyfin/Stremio/Trakt data and an in-memory database; real services and data are ignored")
 	}
-	sv := NewServer(st, dev)
-	sv.loadToken()
 
 	if dev {
 		go func() {

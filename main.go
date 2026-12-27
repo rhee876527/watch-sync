@@ -67,20 +67,28 @@ func defaultDB() string {
 	return "watch-sync.db"
 }
 
-func newEngine(dbPath string, dev bool) (*Engine, *Store, error) {
+const devDBPath = ":memory:"
+
+// openStore opens the sqlite store for a command. -dev always uses a fresh
+// in-memory store: the configured database is never opened, since opening it
+// already runs migrations/backfills and dev must not read or mutate real data.
+func openStore(dbPath string, dev bool) (*Store, error) {
+	if dev {
+		dbPath = devDBPath
+	}
 	st, err := OpenStore(dbPath)
+	if err != nil {
+		return nil, fmt.Errorf("open %s: %w", dbPath, err)
+	}
+	return st, nil
+}
+
+func newEngine(dbPath string, dev bool) (*Engine, *Store, error) {
+	st, err := openStore(dbPath, dev)
 	if err != nil {
 		return nil, nil, err
 	}
 	configureTMDB(st)
-	if dev {
-		// -dev is a scratch mode: drop the static-meta cache so every run
-		// refetches metadata fresh (the serve path clears it in runServe).
-		if err := st.ClearMetaCache(); err != nil {
-			st.Close()
-			return nil, nil, fmt.Errorf("clear meta cache: %w", err)
-		}
-	}
 	eng := &Engine{Store: st}
 	eng.Services = func(s *Store) func(string) (Service, bool) {
 		return makeClientFunc(s, dev)
@@ -91,7 +99,7 @@ func newEngine(dbPath string, dev bool) (*Engine, *Store, error) {
 func runSimple(cmd, dbPath string, dev bool, traktZip string) {
 	eng, st, err := newEngine(dbPath, dev)
 	if err != nil {
-		log.Fatalf("open %s: %v", dbPath, err)
+		log.Fatalf("%v", err)
 	}
 	defer st.Close()
 	ctx := context.Background()
@@ -138,7 +146,7 @@ func runSimple(cmd, dbPath string, dev bool, traktZip string) {
 func runPush(dbPath, from, to string, mirror, dev bool) {
 	eng, st, err := newEngine(dbPath, dev)
 	if err != nil {
-		log.Fatalf("open %s: %v", dbPath, err)
+		log.Fatalf("%v", err)
 	}
 	defer st.Close()
 	target, ok := eng.Client(to)
@@ -174,7 +182,8 @@ Usage:
   watch-sync reset         clear synced_items + library_items (keeps settings)
 
 Flags:  -db <path>   sqlite database (default: $WATCH_SYNC_DB or ./watch-sync.db)
-        -dev         use seeded demo services (no real credentials needed)
+        -dev         use seeded demo services and an ephemeral in-memory database
+                     (ignores -db and WATCH_SYNC_DB; real credentials/data untouched)
         -no-cache    disable the content cache: every read refetches metadata
                      from the live sources (dev use)
         -file <path> Trakt data-export ZIP (required for import-trakt)

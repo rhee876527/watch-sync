@@ -41,7 +41,8 @@ Usage:
   watch-sync reset         clear synced_items + library_items (keeps settings)
 
 Flags:  -db <path>   sqlite database (default: $WATCH_SYNC_DB or ./watch-sync.db)
-        -dev         use seeded demo services (no real credentials needed)
+        -dev         use seeded demo services and an ephemeral in-memory database
+                     (ignores -db and WATCH_SYNC_DB; real credentials/data untouched)
         -file <zip>  Trakt data-export ZIP (import-trakt)
 ```
 
@@ -213,4 +214,5 @@ go build -o watch-sync .
 ```
 
 To try it without real credentials, run any command with `-dev` — it uses
-seeded demo services.
+seeded demo services and a fresh in-memory database. The configured database is
+never opened, so real data is untouched and demo changes disappear on exit.

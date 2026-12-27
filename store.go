@@ -686,9 +686,8 @@ func (s *Store) SetMeta(key string, m CinMeta) error {
 	return s.SetCache(string(KindStaticMeta), key, b)
 }
 
-// ClearMetaCache drops every static-meta cache row. -dev runs call it at
-// startup so metadata always refetches from live sources instead of serving
-// entries up to 15 days old (e.g. after a metadata shape or source change).
+// ClearMetaCache drops every static-meta cache row, forcing metadata to be
+// refetched from live sources on a later read.
 func (s *Store) ClearMetaCache() error {
 	_, err := s.db.Exec(`DELETE FROM cache WHERE kind = ?`, string(KindStaticMeta))
 	return err
