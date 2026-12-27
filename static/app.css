@@ -147,7 +147,6 @@ input[type=text], input[type=password], input[type=url], input[type=number], sel
 
 .hint { color: var(--muted); font-size: .85rem; }
 .muted { color: var(--muted); }
-footer { padding: .6rem 1rem; color: var(--muted); font-size: .8rem; border-top: 1px solid var(--border); }
 
 .spinner {
   width: 1rem; height: 1rem; border-radius: 50%;
@@ -323,10 +322,6 @@ tr.ep .item-title.dim { color: var(--muted); }
 
   main {
     padding: .6rem .75rem calc(3.6rem + env(safe-area-inset-bottom));
-  }
-
-  footer {
-    margin-bottom: calc(3.2rem + env(safe-area-inset-bottom));
   }
 
   .filters { flex-direction: column; }

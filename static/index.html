@@ -85,10 +85,6 @@
   <button class="toast-close" data-on:click="$toast = ''" aria-label="Dismiss">×</button>
 </div>
 
-<footer>
-  <span>bound to 127.0.0.1 · preferences live in the local database</span>
-</footer>
-
 <script>
 if ('serviceWorker' in navigator) {
   navigator.serviceWorker.register('/sw.js').catch(function(){});
