@@ -154,9 +154,9 @@ const fragTemplates = `
     </div>
     <div class="row" style="margin-top:.4rem">
       {{if .IsGroup}}
-      <span class="muted">Watched: {{.GroupWatched}}/{{.GroupCount}} episodes{{if and (gt .GroupWatched 0) (not .Row.LastPlayedAt.IsZero)}} · last {{.Row.LastPlayedAt | shortTime}}{{end}}</span>
+      <span class="muted">Watched: {{.GroupWatched}}/{{.GroupCount}} episodes{{if and (gt .GroupWatched 0) (not .Row.LastPlayedAt.IsZero)}} · last <time data-local-time datetime="{{.Row.LastPlayedAt | timeStr}}">{{.Row.LastPlayedAt | shortTime}}</time>{{end}}</span>
       {{else}}
-      <span class="muted">Watched: {{if .Row.Watched}}yes{{else}}no{{end}}{{if and .Row.Watched (not .Row.WatchedAt.IsZero)}} · {{.Row.WatchedAt | shortTime}}{{end}}</span>
+      <span class="muted">Watched: {{if .Row.Watched}}yes{{else}}no{{end}}{{if and .Row.Watched (not .Row.WatchedAt.IsZero)}} · <time data-local-time datetime="{{.Row.WatchedAt | timeStr}}">{{.Row.WatchedAt | shortTime}}</time>{{end}}</span>
       {{end}}
     </div>
     {{if .Row.LastError}}<div class="line err">✗ {{.Row.LastError}}</div>{{end}}

@@ -155,6 +155,7 @@ func parseTemplates() *template.Template {
 		"srcCell":           srcCell,
 		"join":              strings.Join,
 		"shortTime":         shortTime,
+		"timeStr":           timeStr,
 		"metahubPoster":     metahubPoster,
 		"metahubBackground": metahubBackground,
 		"optFallback":       optFallback,
@@ -200,13 +201,13 @@ func shortTime(v any) string {
 		if t.IsZero() {
 			return ""
 		}
-		return t.Format("2006-01-02 15:04")
+		return t.UTC().Format("2006-01-02 15:04")
 	case string:
 		tt, err := time.Parse(time.RFC3339, t)
 		if err != nil {
 			return t
 		}
-		return tt.Format("2006-01-02 15:04")
+		return tt.UTC().Format("2006-01-02 15:04")
 	}
 	return ""
 }
