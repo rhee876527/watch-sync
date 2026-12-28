@@ -29,6 +29,33 @@ Anyway enough yapping....
 
 App `works` and I have the scars to prove it (got `some` of my Stremio data `corrupted` while `testing app/integration`, luckily it was not `critical` metadata and `restoring` it was not difficult).
 
+## Screenshots
+
+<details>
+<summary>Show / hide screenshots</summary>
+
+### Homepage
+<img src="screenshots/homepage.png" alt="Homepage" width="100%" />
+
+### Items
+<img src="screenshots/items.png" alt="Items" width="100%" />
+
+### Item card
+<img src="screenshots/item-card.png" alt="Item card" width="100%" />
+
+### Episodes view
+<img src="screenshots/episodes-view.png" alt="Episodes view" width="100%" />
+
+### Actions
+<img src="screenshots/actions.png" alt="Actions" width="100%" />
+
+### Settings
+<img src="screenshots/settings.png" alt="Settings" width="100%" />
+
+</details>
+
+
+### Usage
 
 ```
 Usage:
