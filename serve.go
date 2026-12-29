@@ -1785,7 +1785,7 @@ func (s *Server) tmdbPosterFallback(w http.ResponseWriter, r *http.Request) {
 }
 
 // nestSignals converts flat dotted keys ("jellyfin.url") into nested objects,
-// matching how Datastar v1.0.2 stores, binds and serializes signals.
+// matching how Datastar v1.0.5 stores, binds and serializes signals.
 func nestSignals(flat map[string]any) map[string]any {
 	out := map[string]any{}
 	for k, v := range flat {
