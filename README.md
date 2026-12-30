@@ -5,6 +5,56 @@ Pulls your library/watch state from each configured source, merges it into a
 single library view, and pushes watched status between services. Trakt is used
 as a read-only one-shot history import source.
 
+## Architecture
+
+```text
+┌──────────────────────────────────────────────────────────────────────────────────────────┐
+│ CLI: sync / dry-run / report / push / import-trakt / reset                               │
+│ serve: PWA + Datastar SSE fragments; optional token auth; auto-sync loop                 │
+└───────────────┬───────────────────────────────────────────────┬──────────────────────────┘
+                │ Engine calls                                  │ UI/CLI read DB snapshots;
+                ▼                                               │ Settings write settings;
+┌────────────────────────────────────────────────┐  ┌──────────────────────────────────────┐
+│ Engine - relays watch state, never invents it  │  │ SQLite watch-sync.db (local, WAL)    │
+│ pull -> detect unwatches -> merge -> push      │  │ STATE                                │
+│ baseline on first sight; skip unchanged        │  │  settings        UI-owned prefs      │
+│ skip if target already watched                 │  │  library_items   merged archive      │
+│ mirror fresh unwatches; retry failures         │  │  synced_items    push ledger + fps   │
+│ skip items absent from target                  │  │  stremio_baseline episode dates      │
+└───┬─────────────────────────────────┬──────────┘  │ CACHE (non-sync data only)           │
+    │ Service interface               └─ Store ────►│  cache           metadata TTL        │
+    ▼                                               │  jellyfin_posters poster snapshot    │
+┌──────────────────────────────────┐                └───────────────┬──────────────────────┘
+│ Jellyfin, Stremio, demo          │                                │ read/write cache
+│ Pull, MarkWatched,               │                                ▼
+│ WriteProgress                    │                ┌──────────────────────────────────────┐
+└───┬──────────────────────────────┘                │ metadata resolver (server side)      │
+    │ HTTPS                                         │ Cinemeta, TVmaze, TMDB (opt)         │
+    ▼                                               │ Agregarr ratings, metahub            │
+    Jellyfin REST API (self-hosted)                 │ image.tmdb.org (lazy posters)        │
+    api.strem.io datastore (Stremio)                └──────────────────────────────────────┘
+
+Trakt export ZIP --importTraktZip--> library_items (trakt_* only, offline, never pushed)
+```
+
+### Design notes
+
+- **Cache:** `cache(kind, key, payload, fetched_at)` holds `meta` (15d static
+  details), `rating` (24h IMDb rating), and `tmdbposter` (15d poster URL,
+  lazy). Fresh → use; stale/miss → fetch + store; fetch error → stale fallback.
+  Prewarm is single-flight, paced, TTL-filtered, and batches ratings ≤100 ids
+  per request. `-no-cache` always refetches. Watch state/presence is never
+  cached.
+- **Poster chain:** Jellyfin image → Stremio poster → metahub → lazy TMDB →
+  placeholder.
+- **Why this shape:** local-first — one binary + one SQLite DB, no config files
+  or queue; services own watch history and the app only relays it, so no
+  backfill and no re-stamping loops; Trakt is import-only, avoiding
+  VIP/OAuth/tokens/rate limits and staying offline + idempotent; metadata is
+  UI-only and cacheable, so sync never depends on it and ≤15d stale is fine;
+  Stremio stores series-level state, so episode dates are reconstructed
+  forward-only.
+
 # Why does this exist?
 
 Well `Trakt` began limiting their developer `API` access to free users (non-VIP).
